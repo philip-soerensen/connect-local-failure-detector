@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.4.2
+
+Frames come from Connect's snapshots or, for a camera that only streams RTSP,
+from the extension itself; taking them needs no permission. Answers the notes
+of the 0.3.26 review. (0.4.0 and 0.4.1 were local test builds and were never
+released.)
+
+- **RTSP picture source.** Connect makes no pictures out of an RTSP stream (a
+  camera's `stream_url` only feeds the live view), so a printer whose camera
+  only streams RTSP, such as the Buddy3D camera, had nothing to score. On the
+  Spaghetti tab a printer's **Picture source** is now either Connect's pictures
+  of its camera or an **RTSP address**: the extension takes one frame per check
+  interval with the server's ffmpeg, only while the printer prints (always with
+  `detect_only_printing` off), and scores it. The frames stay in the
+  extension, so taking them needs no permission on the printer; `operate` is
+  used for pausing only. Routes `GET /rtsp-sources`,
+  `GET/POST/DELETE /rtsp-sources/{printer}` (observe/operate of the caller on
+  the printer); addresses in `rtsp-sources.json` in the data directory.
+- The address is typed on the tab and kept by the extension, never read back
+  from the server's masked camera settings; a password sent back as `xxxxx`
+  keeps the stored one, and the mask is refused as a password (review note 1).
+- A camera that refuses the login is not asked again until new credentials are
+  saved; other failures back off up to 5 minutes. Passwords are masked in every
+  answer and log line, ffmpeg's messages included.
+- The picture source panel shows the source in use at all times and says
+  "Not saved yet" while a choice on it is not saved.
+- **Every read route checks its caller** (review note 2): `GET /status`,
+  `/history`, `/frames/{name}`, `/printer-settings` and `/rtsp-sources` answer
+  only about printers the caller may observe; listings leave the rest out, a
+  frame of another printer answers 404.
+- **Model hosts in the manifest** (review note 3): `model_url` defaults to the
+  Obico model on www.obico.io, `prototypes_url` to the PrintGuard prototypes on
+  raw.githubusercontent.com, and the PrintGuard encoder has an `egress` entry
+  for raw.githubusercontent.com. A test fails the build if a built-in model URL
+  is missing from `module.yaml`.
+- **Retired** (review note 3): the HTTP-snapshot client (so no redirects to
+  refuse) with its `camera_snapshot_hosts` option, and the 0.3.x built-in
+  feeder (`/feeders`), which pushed frames into a Connect camera and needed an
+  `operate` grant on it. A printer it fed shows a notice on the Spaghetti tab.
+  `camera-pusher.sh` drops the `~/.bashrc` token fallback and is marked legacy.
+- New option `camera_hosts`: an optional allowlist of RTSP camera hosts, named
+  by the RTSP `egress` entry (ports 554 and 322, from the process).
+- Frame images are always answered in full, so the server no longer logs
+  "response status code does not allow body" for the browser's cache checks.
+
 ## 0.3.26
 - Version bump for the 0.3.25 feature set (sidebar pages, tab cleanups, stats reset,
   doc + dark-theme fixes). No code changes beyond the version.

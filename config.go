@@ -14,8 +14,8 @@ type config struct {
 	// config block written by an older release that still has model: would
 	// be refused and the module would not start. When set, it applies while
 	// the switch is OFF.
-	Model         string `json:"model"` // "printguard" or "obico" (default)
-	UsePrintguard bool   `json:"use_printguard"` // settings-page switch; ON = printguard
+	Model              string  `json:"model"`          // "printguard" or "obico" (default)
+	UsePrintguard      bool    `json:"use_printguard"` // settings-page switch; ON = printguard
 	ModelURL           string  `json:"model_url"`
 	ModelSHA256        string  `json:"model_sha256"`
 	PrototypesURL      string  `json:"prototypes_url"`
@@ -37,9 +37,10 @@ type config struct {
 	TileSizePx int `json:"tile_size_px"`
 	// TileOverlap is the minimum overlap fraction between adjacent tiles.
 	TileOverlap float64 `json:"tile_overlap"`
-	// CameraSnapshotHosts is a comma-separated list of camera hosts the
-	// feeder may fetch HTTP snapshots from. Empty refuses all of them.
-	CameraSnapshotHosts string `json:"camera_snapshot_hosts"`
+	// CameraHosts is an optional comma-separated allowlist of the RTSP
+	// camera hosts the camera feeds may pull from. Empty allows the host a
+	// person who may operate the camera typed into its section.
+	CameraHosts string `json:"camera_hosts"`
 }
 
 // builtinModels are the reference models the module can download when
@@ -115,7 +116,7 @@ func defaultConfig() config {
 		MaxFrameBytes:      8 << 20,
 		TileSizePx:         0,
 		TileOverlap:        0.2,
-		CameraSnapshotHosts: "",
+		CameraHosts:        "",
 	}
 }
 
@@ -131,5 +132,3 @@ func (s *settingsStore) load() config {
 	}
 	return defaultConfig()
 }
-
-

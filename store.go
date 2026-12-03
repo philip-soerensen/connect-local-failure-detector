@@ -501,3 +501,18 @@ func sanitize(s string) string {
 		}
 	}, s)
 }
+
+// frameOwner answers the printer whose history entry holds the saved frame
+// name, so the frame route can ask whether its caller may see that printer.
+// A frame no entry holds any more answers false.
+func (s *store) frameOwner(name string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	want := framesDir + "/" + name
+	for _, e := range s.history {
+		if e.Frame == want {
+			return e.Printer, true
+		}
+	}
+	return "", false
+}

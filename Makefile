@@ -1,6 +1,6 @@
 # Local development helpers. The marketplace builder checks Prusa Connect out
 # into .core/ itself (core-ref input of the publish workflow).
-CORE_REF ?= v0.1.0-beta.1
+CORE_REF ?= v0.1.0-beta.2
 
 core:
 	git clone --depth 1 --branch $(CORE_REF) https://github.com/prusa3d/prusa-connect.git .core

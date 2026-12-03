@@ -1,5 +1,6 @@
 <script lang="ts">
   import { heldHost } from './host';
+  import RtspSource from './rtsp-source.svelte';
 
   // The Spaghetti tab on a printer's page. A device-tab is handed the device
   // id and nothing else.
@@ -48,24 +49,18 @@
   let printer = $state<any>(null);
   let history = $state<HistoryEntry[]>([]);
   let error = $state('');
-  let feeder = $state<any>(null);
-  let camName = $state('');
   let cameras = $state<string[]>([]);
-  let camConfigs = $state<Record<string, Record<string, unknown>>>({});
   let printerSettings = $state<any>(null);
 
   async function load() {
     try {
-      const [s, st, h, f, cams, camSets, ps] = await Promise.all([
+      const [s, st, h, cams, ps] = await Promise.all([
         fetch(`${mount}/settings`).then((r) => r.json()),
         fetch(`${mount}/status?printer=${encodeURIComponent(deviceId)}`).then((r) => r.json()),
         fetch(`${mount}/history?printer=${encodeURIComponent(deviceId)}`).then((r) => r.json()),
-        fetch(`${mount}/feeders?printer=${encodeURIComponent(deviceId)}`).then((r) => r.json()),
-        // The cameras registered on this instance for the printer, and their
-        // registered config (stream URL), via the host client (modules cannot
-        // list cameras over the wire).
+        // The cameras registered on this instance for the printer, via the
+        // host client (modules cannot list cameras over the wire).
         hostClient().listCameras({ query: { device: deviceId } }, hostSignal()),
-        hostClient().listCameraSettings({}, hostSignal()),
         fetch(`${mount}/printer-settings?printer=${encodeURIComponent(deviceId)}`).then((r) => r.json()),
       ]);
       settings = s;
@@ -73,38 +68,12 @@
       modelSel = s.model ?? 'printguard';
       printer = st.printers?.[deviceId] ?? null;
       history = h.items ?? [];
-      feeder = f.feeders?.[deviceId] ?? null;
       printerSettings = ps;
       cameras = (cams.items ?? []).map((c: any) => c.name);
-      camConfigs = Object.fromEntries(
-        (camSets.items ?? []).map((c: any) => [c.name, c.config ?? {}]),
-      );
-      if (feeder) {
-        camName = feeder.camera ?? '';
-      }
       error = '';
     } catch (e: any) {
       error = String(e);
     }
-  }
-
-  // The RTSP stream of a camera, read from the camera's own registered config
-  // (stream_url for generic cameras, url for rtsp cameras) — the user never
-  // types a URL.
-  const streamOf = (name: string): string => {
-    const c = camConfigs[name] ?? {};
-    return (c.stream_url ?? c.url ?? '') as string;
-  };
-
-  async function saveFeeder() {
-    if (!camName) return;
-    const r = await fetch(`${mount}/feeders`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ printer: deviceId, camera: camName, rtsp_url: streamOf(camName) }),
-    });
-    if (!r.ok) error = `feeder refused: ${await r.text()}`;
-    await load();
   }
 
   async function patch(p: Record<string, unknown>) {
@@ -244,22 +213,16 @@
   </p>
 
   <h3>Camera (this printer)</h3>
-  <p class="muted">
-    The camera registered on this instance for the printer, as configured in Connect Local.
-    {#if feeder}<span class="ok">active → {feeder.camera}</span>{:else}no camera selected — frames won't flow until you pick one.{/if}
-  </p>
-  <div class="row">
-    <label>
-      Camera
-      <select bind:value={camName} onchange={saveFeeder}>
-        {#if cameras.length === 0}<option value="">no cameras registered for this printer</option>{/if}
-        {#each cameras as c (c)}
-          <option value={c}>{c}</option>
-        {/each}
-        {#if camName && !cameras.includes(camName)}<option value={camName}>{camName} (saved)</option>{/if}
-      </select>
-    </label>
-  </div>
+  {#if printer?.legacy_feeder_camera}
+    <p class="err">
+      The built-in feeder of 0.3.x is retired, and camera “{printer.legacy_feeder_camera}” gets no frames from it any
+      more. If it only streams RTSP, choose RTSP address below.
+    </p>
+  {/if}
+  <RtspSource {deviceId} when={settings?.detect_only_printing === false ? 'while detection is on' : 'while it prints'} />
+  {#if cameras.length > 0}
+    <p class="muted small">Cameras of this printer in Connect: {cameras.join(', ')}.</p>
+  {/if}
 
   <h3>History</h3>
   {#if history.length === 0}
@@ -367,5 +330,8 @@
   }
   .ok {
     color: #2a2;
+  }
+  .small {
+    font-size: 0.75rem;
   }
 </style>

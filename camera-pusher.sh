@@ -2,14 +2,17 @@
 # camera-pusher.sh — grab one frame from the Buddy3D camera's RTSP stream and
 # push it to the Connect Local camera's snapshot endpoint.
 #
+# LEGACY: since 0.4.0 the module offers the camera type "RTSP camera (Failure
+# Detector)" and takes the pictures itself; this script is only for a server
+# that cannot run the module's feed. It is not part of the release.
+#
 # Why this exists: the generic camera driver only produces *stills* from
 # `snapshot_url` (HTTP) or from pushed frames. `stream_url: rtsp://...` feeds
 # the live view only. The Buddy3D camera exposes RTSP alone (no HTTP port), so
 # a frame has to be pulled from RTSP and pushed here.
 #
 # The token comes from CONNECT_TOKEN in the environment, or from
-# ~/.config/camera-pusher.env (KEY=VALUE lines, chmod 600), or as a last
-# resort from connecttoken='...' in ~/.bashrc.
+# ~/.config/camera-pusher.env (KEY=VALUE lines, chmod 600).
 # Override with CONNECT_TOKEN / CONNECT_URL / RTSP_URL / CAMERA env vars.
 
 set -eu
@@ -22,11 +25,7 @@ if [ -z "$TOKEN" ] && [ -f "$HOME/.config/camera-pusher.env" ]; then
     TOKEN="$(grep -oP '^CONNECT_TOKEN=\K.*' "$HOME/.config/camera-pusher.env" | head -1)"
 fi
 if [ -z "$TOKEN" ]; then
-    TOKEN="$(grep -oP "connecttoken='\K[^']+" "$HOME/.bashrc" 2>/dev/null | head -1)"
-fi
-
-if [ -z "$TOKEN" ]; then
-    echo "camera-pusher: no connect token found (set CONNECT_TOKEN or connecttoken in ~/.bashrc)" >&2
+    echo "camera-pusher: no connect token found (set CONNECT_TOKEN, or CONNECT_TOKEN= in ~/.config/camera-pusher.env)" >&2
     exit 1
 fi
 
