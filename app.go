@@ -46,9 +46,15 @@ type app struct {
 	modelOn     bool
 	detector    *detector
 
-	conn          *wirerpc.Conn
-	feederMu      sync.Mutex
-	feederCancels map[string]context.CancelFunc
+	// storeMu guards the store pointer while plugin.configure sets it.
+	storeMu sync.Mutex
+	// rtsp pulls frames from printers whose picture source is an RTSP
+	// address (feed.go); they are scored like Connect's snapshots.
+	rtsp *rtspSources
+	// bus and devices are set by watch for the RTSP frames.
+	clientsMu sync.Mutex
+	bus       *busapi.Client
+	devices   *deviceapi.Client
 
 	// inflight bounds concurrent detections; a camera snapshot cadence is
 	// slow, so two slots are plenty.
@@ -56,10 +62,35 @@ type app struct {
 }
 
 func newApp() *app {
-	return &app{
+	a := &app{
 		states:   map[string]*printerState{},
 		inflight: make(chan struct{}, 2),
 	}
+	a.rtsp = newRTSPSources(rtspHooks{
+		want: func(ctx context.Context, printer string) bool {
+			cfg := a.settings.load()
+			if !cfg.Enabled {
+				return false
+			}
+			if !cfg.DetectOnlyPrinting {
+				return true
+			}
+			_, devices := a.clients()
+			return devices != nil && a.printingNow(ctx, devices, printer)
+		},
+		interval: func(printer string) time.Duration {
+			return time.Duration(a.intervalFor(printer, a.settings.load())) * time.Second
+		},
+		frame: func(ctx context.Context, printer string, jpeg []byte) {
+			bus, devices := a.clients()
+			if bus == nil || devices == nil {
+				return
+			}
+			a.scoreFrame(ctx, bus, devices, frameIn{Printer: printer, Camera: "rtsp", Taken: time.Now(), Bytes: jpeg})
+		},
+		hosts: func() []string { return splitHosts(a.settings.load().CameraHosts) },
+	})
+	return a
 }
 
 // configure answers plugin.configure. The host sends the manifest's defaults
@@ -114,8 +145,8 @@ func (a *app) configure(ctx context.Context, held config, dataDir string) error 
 	if held.TileOverlap != 0 {
 		cfg.TileOverlap = held.TileOverlap
 	}
-	if held.CameraSnapshotHosts != "" {
-		cfg.CameraSnapshotHosts = held.CameraSnapshotHosts
+	if held.CameraHosts != "" {
+		cfg.CameraHosts = held.CameraHosts
 	}
 	cfg.PauseOnFailure = held.PauseOnFailure
 	cfg.DetectOnlyPrinting = held.DetectOnlyPrinting
@@ -134,9 +165,13 @@ func (a *app) configure(ctx context.Context, held config, dataDir string) error 
 	}
 	a.base.Store(cfg)
 	a.dataDir = dataDir
-	a.feederMu.Lock()
+	a.storeMu.Lock()
 	a.store = newStore(dataDir)
-	a.feederMu.Unlock()
+	a.storeMu.Unlock()
+	a.rtsp.load(dataDir)
+	if legacy := a.store.allFeeders(); len(legacy) > 0 {
+		slog.WarnContext(ctx, "the built-in feeder of 0.3.x is retired: set an RTSP picture source for each printer it fed on the Spaghetti tab", "printers", len(legacy))
+	}
 	// A model changed on the global settings page clears the Spaghetti-tab
 	// override, so both pages edit the same option (last writer wins).
 	a.store.noteBaseModel(cfg.Model)
@@ -179,7 +214,27 @@ func (a *app) watch(ctx context.Context, conn *wirerpc.Conn) {
 	files := storageapi.NewClient(conn)
 	devices := deviceapi.NewClient(conn)
 
-	go a.feedCameras(ctx, conn)
+	a.clientsMu.Lock()
+	a.bus, a.devices = bus, devices
+	a.clientsMu.Unlock()
+	go a.rtsp.run(ctx)
+	// Preload the model so the Spaghetti tab shows it as loaded and a bad
+	// download surfaces at startup instead of on the first frame. The store
+	// is set by plugin.configure, which the host sends first; wait for it.
+	go func() {
+		for ctx.Err() == nil {
+			a.storeMu.Lock()
+			ready := a.store != nil
+			a.storeMu.Unlock()
+			if ready {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if _, err := a.getDetector(ctx, a.settings.load()); err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "the model could not be preloaded", "error", err)
+		}
+	}()
 
 	params := busapi.SubscribeParams{Types: []string{
 		event.TypeCameraSnapshotCaptured,
@@ -247,23 +302,76 @@ func (a *app) handleEvent(ctx context.Context, bus *busapi.Client, files *storag
 }
 
 // onSnapshot fetches the frame, runs detection and updates the printer state.
+// clients answers the bus and device clients watch set, nil before.
+func (a *app) clients() (*busapi.Client, *deviceapi.Client) {
+	a.clientsMu.Lock()
+	defer a.clientsMu.Unlock()
+	return a.bus, a.devices
+}
+
+// frameIn is one frame to score: from a Connect snapshot (Path names it in
+// the storage) or from the printer's RTSP source (Camera "rtsp", no Path).
+type frameIn struct {
+	Printer string
+	Camera  string
+	Taken   time.Time
+	Path    string
+	Bytes   []byte
+}
+
+// onSnapshot reads one of Connect's stored camera snapshots and scores it. A
+// printer with an RTSP source is scored from that source only.
 func (a *app) onSnapshot(ctx context.Context, bus *busapi.Client, files *storageapi.Client, devices *deviceapi.Client, printer string, snap snapshotEvent) {
-	// A single bad frame or mismatched model must never take the module
-	// down: the host restarts us, losing all state, on a panic.
 	defer func() {
 		if r := recover(); r != nil {
 			slog.ErrorContext(ctx, "snapshot processing panicked", "printer", printer, "panic", r)
 		}
 	}()
+	if a.rtsp.has(printer) {
+		return
+	}
 	cfg := a.settings.load()
+	if !cfg.Enabled {
+		return
+	}
+	if snap.Bytes <= 0 || snap.Bytes > cfg.MaxFrameBytes {
+		return
+	}
+	f, err := files.Open(ctx, storageapi.Target{Storage: snap.Storage, Path: snap.Path})
+	if err != nil {
+		slog.WarnContext(ctx, "a snapshot could not be opened", "storage", snap.Storage, "path", snap.Path, "error", err)
+		return
+	}
+	if f.Size() > cfg.MaxFrameBytes {
+		return
+	}
+	buf := make([]byte, f.Size())
+	if _, err := f.ReadAt(buf, 0); err != nil && err != io.EOF {
+		slog.WarnContext(ctx, "a snapshot could not be read", "path", snap.Path, "error", err)
+		return
+	}
+	a.scoreFrame(ctx, bus, devices, frameIn{Printer: printer, Camera: snap.Camera, Taken: snap.Taken, Path: snap.Path, Bytes: buf})
+}
 
+// scoreFrame runs detection over one frame and updates the printer's state:
+// history, alert, and pause when allowed.
+func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *deviceapi.Client, in frameIn) {
+	// A single bad frame or mismatched model must never take the module
+	// down: the host restarts us, losing all state, on a panic.
+	printer, buf := in.Printer, in.Bytes
+	defer func() {
+		if r := recover(); r != nil {
+			slog.ErrorContext(ctx, "frame scoring panicked", "printer", printer, "panic", r)
+		}
+	}()
+	cfg := a.settings.load()
 	if !cfg.Enabled {
 		return
 	}
 	if cfg.DetectOnlyPrinting && !a.printingNow(ctx, devices, printer) {
 		return
 	}
-	if snap.Bytes <= 0 || snap.Bytes > cfg.MaxFrameBytes {
+	if len(buf) == 0 || int64(len(buf)) > cfg.MaxFrameBytes {
 		return
 	}
 
@@ -277,17 +385,6 @@ func (a *app) onSnapshot(ctx context.Context, bus *busapi.Client, files *storage
 	det, err := a.getDetector(ctx, cfg)
 	if err != nil {
 		slog.WarnContext(ctx, "no detector available", "error", err)
-		return
-	}
-
-	f, err := files.Open(ctx, storageapi.Target{Storage: snap.Storage, Path: snap.Path})
-	if err != nil {
-		slog.WarnContext(ctx, "a snapshot could not be opened", "storage", snap.Storage, "path", snap.Path, "error", err)
-		return
-	}
-	buf := make([]byte, f.Size())
-	if _, err := f.ReadAt(buf, 0); err != nil && err != io.EOF {
-		slog.WarnContext(ctx, "a snapshot could not be read", "path", snap.Path, "error", err)
 		return
 	}
 
@@ -305,21 +402,21 @@ func (a *app) onSnapshot(ctx context.Context, bus *busapi.Client, files *storage
 	if st.lastHash == h {
 		st.dups++
 		a.mu.Unlock()
-		slog.InfoContext(ctx, "the same camera frame arrived again; skipping", "printer", printer, "path", snap.Path)
+		slog.InfoContext(ctx, "the same camera frame arrived again; skipping", "printer", printer, "path", in.Path)
 		return
 	}
 	st.lastHash = h
 	a.mu.Unlock()
 
 	if !a.throttle(printer, cfg) {
-		slog.DebugContext(ctx, "frame throttled", "printer", printer, "camera", snap.Camera,
+		slog.DebugContext(ctx, "frame throttled", "printer", printer, "camera", in.Camera,
 			"interval_s", a.intervalFor(printer, cfg))
 		return
 	}
 
 	img, _, err := image.Decode(bytesReader(buf))
 	if err != nil {
-		slog.WarnContext(ctx, "a snapshot is not a decodable image", "path", snap.Path, "error", err)
+		slog.WarnContext(ctx, "a snapshot is not a decodable image", "path", in.Path, "error", err)
 		return
 	}
 
@@ -327,37 +424,37 @@ func (a *app) onSnapshot(ctx context.Context, bus *busapi.Client, files *storage
 	dets, maxConf, err := det.detect(img, cfg.Threshold, cfg.NMS)
 	took := time.Since(start)
 	if err != nil {
-		slog.WarnContext(ctx, "detection failed", "printer", printer, "camera", snap.Camera, "took", took, "error", err)
+		slog.WarnContext(ctx, "detection failed", "printer", printer, "camera", in.Camera, "took", took, "error", err)
 		return
 	}
 
 	alerting, paused := a.update(printer, maxConf, len(dets))
-	slog.InfoContext(ctx, "frame scored", "printer", printer, "camera", snap.Camera,
+	slog.InfoContext(ctx, "frame scored", "printer", printer, "camera", in.Camera,
 		"took", took.String(), "max_confidence", maxConf, "detections", len(dets),
 		"smoothed", a.smoothedOf(printer))
 
 	if a.store != nil {
 		a.store.record(historyEntry{
-			Taken:        snap.Taken,
+			Taken:        in.Taken,
 			Printer:      printer,
-			Camera:       snap.Camera,
+			Camera:       in.Camera,
 			MaxConf:      maxConf,
 			Smoothed:     a.smoothedOf(printer),
 			Detections:   len(dets),
 			Alerting:     alerting,
-			SnapshotPath: snap.Path,
+			SnapshotPath: in.Path,
 		}, buf)
 	}
 
 	if alerting {
 		payload := map[string]any{
 			"printer":        printer,
-			"camera":         snap.Camera,
+			"camera":         in.Camera,
 			"smoothed":       a.smoothedOf(printer),
 			"max_confidence": maxConf,
 			"detections":     dets,
-			"snapshot":       snap.Path,
-			"taken":          snap.Taken.UTC(),
+			"snapshot":       in.Path,
+			"taken":          in.Taken.UTC(),
 		}
 		if err := bus.Emit(ctx, "alert", "printer/"+printer, payload); err != nil {
 			slog.WarnContext(ctx, "an alert could not be published", "error", err)
@@ -527,18 +624,18 @@ func downloadVerified(ctx context.Context, url, path, sha string) error {
 
 // printerState is the per-printer prediction state.
 type printerState struct {
-	printing  bool
-	known     bool // printing was confirmed by a job event or a jobs query
-	frames    int64
+	printing   bool
+	known      bool // printing was confirmed by a job event or a jobs query
+	frames     int64
 	detections int64
-	maxConf   float64
-	smoothed  float64
-	alerting  bool
-	paused    bool
-	dups      int64  // frames skipped because they were byte-identical to the previous one
-	lastHash  string // sha256 of the last processed frame, for dedup
-	lastFrame time.Time
-	lastCam   time.Time
+	maxConf    float64
+	smoothed   float64
+	alerting   bool
+	paused     bool
+	dups       int64  // frames skipped because they were byte-identical to the previous one
+	lastHash   string // sha256 of the last processed frame, for dedup
+	lastFrame  time.Time
+	lastCam    time.Time
 }
 
 func (a *app) state(printer string) *printerState {

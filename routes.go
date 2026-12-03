@@ -60,8 +60,16 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 	}
 	mux := http.NewServeMux()
 
+	// GET /status is the model state and the per-printer scoring state of the
+	// printers the caller may observe. ?printer=<id> asks about one printer,
+	// and answers 403 when the caller may not observe it.
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		cfg := a.settings.load()
+		caller := a.callerAccessFor(r)
+		one := r.URL.Query().Get("printer")
+		if one != "" && !caller.maySeeOr403(w, r, one) {
+			return
+		}
 		a.detMu.Lock()
 		model := "not loaded"
 		if a.detector != nil {
@@ -90,12 +98,26 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 			}
 		}
 		// ?printer=<id> asks about one printer even before any frame arrived.
-		if id := r.URL.Query().Get("printer"); id != "" {
-			if _, ok := printers[id]; !ok {
-				printers[id] = map[string]any{}
+		if one != "" {
+			if _, ok := printers[one]; !ok {
+				printers[one] = map[string]any{}
 			}
 		}
 		a.mu.Unlock()
+		for id := range printers {
+			if (one != "" && id != one) || !caller.maySee(r.Context(), id) {
+				delete(printers, id)
+			}
+		}
+		// A printer the retired 0.3.x feeder fed: the tab says how to move it
+		// to this module's camera type.
+		if a.store != nil {
+			for id, legacy := range a.store.allFeeders() {
+				if m, ok := printers[id].(map[string]any); ok && legacy.Camera != "" {
+					m["legacy_feeder_camera"] = legacy.Camera
+				}
+			}
+		}
 
 		// Ask the host whether this module may operate each printer (pause on
 		// failure needs it); the Spaghetti tab shows an error when it may not.
@@ -190,66 +212,32 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		})
 	})
 
-	// GET /feeders?printer=<id> is the per-printer camera source the built-in
-	// feeder uses (the camera belongs to the printer, not the module).
-	mux.HandleFunc("GET /feeders", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		out := map[string]any{}
-		if id := r.URL.Query().Get("printer"); id != "" {
-			if conf, ok := a.store.feeder(id); ok {
-				out[id] = conf.public()
-			}
-		} else if a.store != nil {
-			for id, conf := range a.store.allFeeders() {
-				out[id] = conf.public()
-			}
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"feeders": out, "asked_by": routesapi.PrincipalOf(r)})
-	})
-
-	// POST /feeders sets the camera source for one printer and starts (or
-	// stops) its feeder. Empty camera+urls clears it.
-	mux.HandleFunc("POST /feeders", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Printer     string `json:"printer"`
-			feederConf
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
-			return
-		}
-		if body.Printer == "" || body.Camera == "" || (body.RTSPURL == "" && body.SnapshotURL == "") {
-			http.Error(w, `{"error":"need printer, camera and rtsp_url or snapshot_url (all empty clears)"}`, http.StatusBadRequest)
-			return
-		}
-		// Only a caller that may operate this printer may change its feeder.
-		if !a.mayOperate(w, r, "operate", "device", body.Printer) {
-			return
-		}
-		if err := a.setFeeder(r.Context(), body.Printer, body.feederConf); err != nil {
-			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "printer": body.Printer, "feeder": body.feederConf})
-	})
+	// The printers' RTSP picture sources (feed.go).
+	a.rtsp.rtspRoutes(mux, func() *accessapi.Client { return a.access })
 
 	// GET/POST /printer-settings?printer=<id> are the per-printer run-time
 	// settings from the Spaghetti tab. Each supersedes the global option of
 	// the same name when set. Writes need operate on the printer.
 	mux.HandleFunc("GET /printer-settings", func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("printer")
+		if id == "" {
+			http.Error(w, `{"error":"need printer"}`, http.StatusBadRequest)
+			return
+		}
+		if !a.callerAccessFor(r).maySeeOr403(w, r, id) {
+			return
+		}
 		out := printerOverride{}
-		if id != "" {
+		if a.store != nil {
 			out, _ = a.store.printerOverrideOf(id)
 		}
 		cfg := a.settings.load()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"printer":               id,
-			"interval_seconds":      out.IntervalSeconds,
+			"printer":                  id,
+			"interval_seconds":         out.IntervalSeconds,
 			"default_interval_seconds": cfg.MinIntervalSeconds,
-			"asked_by":              routesapi.PrincipalOf(r),
+			"asked_by":                 routesapi.PrincipalOf(r),
 		})
 	})
 	mux.HandleFunc("POST /printer-settings", func(w http.ResponseWriter, r *http.Request) {
@@ -281,26 +269,44 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "printer": body.Printer, "interval_seconds": ov.IntervalSeconds})
 	})
 
-	// GET /history?printer=<id> lists scored frames, newest first.
+	// GET /history?printer=<id> lists scored frames, newest first, of the
+	// printers the caller may observe. Naming a printer the caller may not
+	// observe answers 403.
 	mux.HandleFunc("GET /history", func(w http.ResponseWriter, r *http.Request) {
+		caller := a.callerAccessFor(r)
 		printer := r.URL.Query().Get("printer")
-		var entries []historyEntry
-		if a.store != nil {
-			entries = a.store.listHistory(printer)
+		if printer != "" && !caller.maySeeOr403(w, r, printer) {
+			return
 		}
-		if entries == nil {
-			entries = []historyEntry{}
+		entries := []historyEntry{}
+		if a.store != nil {
+			for _, e := range a.store.listHistory(printer) {
+				if caller.maySee(r.Context(), e.Printer) {
+					entries = append(entries, e)
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": entries})
 	})
 
-	// GET /frames/{name} serves one saved frame JPEG.
+	// GET /frames/{name} serves one saved frame JPEG to a caller that may
+	// observe the printer it was taken of. A frame of another printer answers
+	// as one this module does not hold.
 	mux.HandleFunc("GET /frames/{name}", func(w http.ResponseWriter, r *http.Request) {
 		if a.store == nil {
 			http.Error(w, "no data directory", http.StatusServiceUnavailable)
 			return
 		}
+		owner, ok := a.store.frameOwner(r.PathValue("name"))
+		if !ok || !a.callerAccessFor(r).maySee(r.Context(), owner) {
+			http.Error(w, "no such frame", http.StatusNotFound)
+			return
+		}
+		// Always answer the image itself: a 304 to the browser's cache check
+		// has no body, which the host's relay logs as a failed answer.
+		r.Header.Del("If-Modified-Since")
+		r.Header.Del("If-None-Match")
 		p, err := a.store.framePath(r.PathValue("name"))
 		if err != nil {
 			http.Error(w, "bad frame name", http.StatusBadRequest)

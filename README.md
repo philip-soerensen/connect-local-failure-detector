@@ -18,6 +18,20 @@ in `lib/prediction.py`), publishes `<namespace>/failure.alert` events, and can
 pause the print (`core.command.pause_print`, needs the `operate` grant on the
 printer).
 
+## Cameras that only stream RTSP (0.4.0)
+
+Connect makes no pictures out of an RTSP stream (a camera's `stream_url` only
+feeds the live view), so a printer whose camera only streams RTSP, such as the
+Buddy3D camera, gets no `camera.snapshot.captured` events. On the Spaghetti
+tab such a printer gets an **RTSP picture source**: the module pulls one JPEG
+per check interval with the server's ffmpeg while the printer prints
+(`feed.go`) and scores it like a snapshot. The frames stay in the module, so
+taking them needs no permission (`operate` is only for pausing). Addresses
+live in `rtsp-sources.json` in the module's data directory; routes
+`GET/POST/DELETE /rtsp-sources[/{printer}]` check observe/operate of the
+caller on the printer. A printer with an RTSP source ignores Connect's
+snapshots.
+
 ## What it does, per camera snapshot
 
 1. `camera.snapshot.captured` arrives (the camera's own cadence, ~10 s for an

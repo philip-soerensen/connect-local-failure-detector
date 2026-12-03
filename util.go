@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 	"os"
+	"strings"
+	"time"
 )
 
 // bytesReader adapts a byte slice to io.Reader without copying.
@@ -55,4 +56,15 @@ func verifySHA256(path, want string) error {
 		return fmt.Errorf("failure-detector: %s: sha256 %s does not match the configured %s", path, got, want)
 	}
 	return nil
+}
+
+// splitHosts reads a comma-separated host list, dropping empty entries.
+func splitHosts(list string) []string {
+	var out []string
+	for _, h := range strings.Split(list, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
 }
