@@ -7,9 +7,9 @@
 
 name: failure-detector
 title: Failure Detector
-summary: Watches printer cameras during prints and detects failed prints (spaghetti) with an on-device AI model (obico or printguard, your choice), Obico-style. Alerts on the event stream and can pause the printer. RTSP cameras are pulled with ffmpeg installed on the server.
+summary: Watches printer cameras during prints and detects failed prints (spaghetti) with an on-device AI model (obico or printguard, your choice), Obico-style. Alerts on the event stream and can pause the printer. A printer whose camera only streams RTSP, such as the Buddy3D camera, can use an RTSP address as its picture source; the frames are taken with ffmpeg installed on the server.
 kind: sink
-version: 0.3.26
+version: 0.4.2
 license: AGPL-3.0-or-later
 # The plugin wire major the process half speaks.
 contract_major: 1
@@ -20,6 +20,9 @@ openapi: openapi.json
 # operator approves it at `module add -approve`, which grants the viewer role
 # for `observe` (and read_storage); `operate` on a printer additionally needs a
 # grant written for sink:failure-detector on that printer to pause prints.
+# `operate` is used for pausing and nothing else: taking and scoring frames,
+# from Connect's snapshots or from an RTSP source, needs no grant, so an
+# operator who never writes the grant still gets detection and alerts.
 permissions:
   - observe
   - read_storage
@@ -37,25 +40,39 @@ needs:
   data: true
   memory_mib: 1024
 
-# Outbound connections the module makes. The model download goes to whatever
-# host `model_url` names (preset: www.obico.io), so the host is read from that
-# option and the operator sees the target at install approval.
+# Outbound connections the module makes.
+#
+# The model download goes to the host of `model_url`, whose default is the
+# Obico model on www.obico.io. The PrintGuard model (use_printguard) is the
+# fixed raw.githubusercontent.com address below, and its prototypes the host of
+# `prototypes_url`. Every download is checked against a pinned sha256.
+#
+# Cameras: a printer whose picture source is an RTSP address is pulled by the
+# server's ffmpeg, from the host a person who may operate that printer typed on
+# its Spaghetti tab, only while frames are wanted (while it prints, by
+# default). The frames stay in the module. `camera_hosts` lists the hosts the
+# operator allows; empty allows the typed host.
 egress:
   - option: model_url
     from: process
     ports: [443]
-    why: Download the ONNX detection model once, on first use.
+    why: Download the Obico ONNX detection model once, on first use (the default model).
+    sends: Nothing leaves the server; the model bytes arrive over HTTPS.
+  - host: raw.githubusercontent.com
+    from: process
+    ports: [443]
+    why: Download the PrintGuard encoder once, on first use, when use_printguard is on.
     sends: Nothing leaves the server; the model bytes arrive over HTTPS.
   - option: prototypes_url
     from: process
     ports: [443]
-    why: Download the PrintGuard class prototypes once, on first use (model=printguard only).
+    why: Download the PrintGuard class prototypes once, on first use, when use_printguard is on.
     sends: Nothing leaves the server; the prototypes arrive over HTTPS.
-  - option: camera_snapshot_hosts
+  - option: camera_hosts
     from: process
-    ports: [80, 443, 8080]
-    why: Camera access. HTTP snapshots go only to the hosts in camera_snapshot_hosts (empty refuses all); RTSP cameras (feeder rtsp_url) are pulled with ffmpeg installed on the server.
-    sends: A GET for one JPEG, with the camera's digest credentials, to a host the operator named.
+    ports: [554, 322]
+    why: Take one frame per interval, while a printer prints, from the RTSP stream set as that printer's picture source, with the server's ffmpeg.
+    sends: An RTSP session, with the user name and password typed for that camera, to the camera's host.
 
 # The settings, with defaults. The host sends the result on plugin.configure
 # before any other call; the operator overrides keys in the instance's
@@ -71,16 +88,16 @@ options:
     summary: "Switch for the light model: ON runs printguard (~5 MB ShuffleNetV2 + prototypes, GPL-2.0 project, fast on CPU, 224x224); OFF runs obico (default; AGPL-3.0, ~200 MB detector, 416x416). The dropdown on the Spaghetti tab overrides this until the switch is changed again. (Older releases had a free-text model option here; a leftover model: key in the config block still applies when this switch is OFF.)"
   - key: model_url
     type: url
-    default: ""
-    summary: "Override for the ONNX model URL. Empty uses the selected built-in model's URL (printguard = the PrintGuard encoder; obico = the Obico reference detector)."
+    default: "https://www.obico.io/static_pub/ml-models/model-weights-5a6b1be1fa.onnx"
+    summary: "The ONNX model URL. The default is the Obico reference detector; with use_printguard on, the PrintGuard encoder at https://raw.githubusercontent.com/oliverbravery/PrintGuard/3310b30c87dd3d4b8bd0695cb05c0064c47b68d7/models/encoder_float32.onnx is used instead. Another URL is a third-party model: set model_sha256 with it."
   - key: model_sha256
     type: string
     default: ""
     summary: Hex sha256 the downloaded model file must match. Refuses to load otherwise. Empty uses the selected built-in model's sha256. Set together with model_url for a third-party model.
   - key: prototypes_url
     type: url
-    default: ""
-    summary: Override for the PrintGuard prototypes.json URL (only used when model=printguard). Empty uses the built-in URL.
+    default: "https://raw.githubusercontent.com/oliverbravery/PrintGuard/3310b30c87dd3d4b8bd0695cb05c0064c47b68d7/models/prototypes.json"
+    summary: The PrintGuard prototypes.json URL (only used when use_printguard is on). Another URL needs prototypes_sha256.
   - key: prototypes_sha256
     type: string
     default: ""
@@ -121,10 +138,10 @@ options:
     type: int
     default: "8388608"
     summary: Largest camera frame, in bytes, the module will read and decode (the host caps pushes at 8 MiB). Also the cap for HTTP camera snapshot fetches.
-  - key: camera_snapshot_hosts
+  - key: camera_hosts
     type: string
     default: ""
-    summary: Comma-separated hosts the feeder may fetch HTTP camera snapshots from (snapshot_url). Empty (default) refuses all HTTP snapshot fetches; RTSP feeders are unaffected. Declared as egress above.
+    summary: Optional comma-separated allowlist of the RTSP camera hosts this module may pull frames from. Empty allows the host typed as a printer's RTSP picture source by a person who may operate that printer. Declared as egress above.
 
 # The browser half: a tab titled "Spaghetti" on every printer's page, next to
 # Files, Camera, Printer and History. The built bundle lives under ui/ in the

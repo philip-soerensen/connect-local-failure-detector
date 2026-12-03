@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "failure-detector",
-    "version": "0.3.26",
+    "version": "0.4.2",
     "description": "Routes failure-detector serves, relative to its mount /api/v1/modules/<namespace>/."
   },
   "paths": {
@@ -10,7 +10,7 @@
       "get": {
         "operationId": "read-status",
         "summary": "Detection state of every printer",
-        "description": "Per-printer smoothed failure probability, frame and detection counters, and whether a print is running. Also the model load state.",
+        "description": "Per-printer smoothed failure probability, frame and detection counters, and whether a print is running. Also the model load state. Only printers the caller may observe are listed; ?printer=<id> answers 403 when the caller may not observe it.",
         "responses": {
           "200": {
             "description": "The state.",
@@ -216,7 +216,7 @@
             }
           }
         },
-        "description": "Scored camera frames with their pass/fail verdict, newest first."
+        "description": "Scored camera frames with their pass/fail verdict, newest first. Only entries of printers the caller may observe are listed; ?printer=<id> answers 403 when the caller may not observe it."
       }
     },
     "/frames/{name}": {
@@ -246,93 +246,14 @@
             }
           }
         },
-        "description": "One saved frame JPEG from the history, for the thumbnails on the Spaghetti tab."
-      }
-    },
-    "/feeders": {
-      "get": {
-        "operationId": "read-feeders",
-        "summary": "Per-printer camera sources for the built-in feeder",
-        "description": "Answers the feeder configs, for one printer with ?printer=<id> or for all. The camera token is never returned, only token_set (whether one is stored).",
-        "parameters": [
-          {
-            "name": "printer",
-            "in": "query",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "The feeder configs.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "operationId": "write-feeder",
-        "summary": "Set the camera source for one printer and start its feeder",
-        "description": "Body: {printer, camera, rtsp_url or snapshot_url, user, token}. rtsp_url must be rtsp:// or rtsps:// and frames are grabbed with the system ffmpeg (protocol-whitelisted); snapshot_url must be http(s) with a host listed in camera_snapshot_hosts and is body-capped. Requires the caller to operate the printer.",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "properties": {
-                  "printer": {
-                    "type": "string"
-                  },
-                  "camera": {
-                    "type": "string"
-                  },
-                  "rtsp_url": {
-                    "type": "string"
-                  },
-                  "snapshot_url": {
-                    "type": "string"
-                  },
-                  "user": {
-                    "type": "string"
-                  },
-                  "token": {
-                    "type": "string"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "The feeder now running.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": true
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad request."
-          }
-        }
+        "description": "One saved frame JPEG from the history, for the thumbnails on the Spaghetti tab. Answers 404 unless the caller may observe the printer the frame was taken of."
       }
     },
     "/printer-settings": {
       "get": {
         "operationId": "read-printer-settings",
         "summary": "Per-printer run-time settings (Spaghetti tab)",
-        "description": "Per-printer settings that supersede the global options when set. ?printer=<id> required. interval_seconds null means the global min_interval_seconds default applies.",
+        "description": "Per-printer settings that supersede the global options when set. ?printer=<id> required. interval_seconds null means the global min_interval_seconds default applies. ?printer=<id> is required; answers 403 when the caller may not observe the printer.",
         "parameters": [
           {
             "name": "printer",
@@ -382,6 +303,257 @@
         "responses": {
           "200": {
             "description": "The new per-printer settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rtsp-sources": {
+      "get": {
+        "operationId": "list-rtsp-sources",
+        "summary": "The RTSP picture sources of the printers the caller may observe",
+        "description": "A printer with an RTSP source gets its frames from that stream: the module pulls one JPEG per interval with the server's ffmpeg, only while it wants frames, and uses it itself (nothing is handed to Connect). Only printers the caller may observe are listed. Passwords are masked.",
+        "responses": {
+          "200": {
+            "description": "The sources.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "printer": {
+                            "type": "string"
+                          },
+                          "rtsp_url": {
+                            "type": "string",
+                            "description": "The address with the password masked as xxxxx."
+                          },
+                          "host": {
+                            "type": "string"
+                          },
+                          "has_password": {
+                            "type": "boolean"
+                          },
+                          "last_frame": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "last_error": {
+                            "type": "string"
+                          },
+                          "stopped": {
+                            "type": "boolean",
+                            "description": "The camera refused the login; the source waits for new credentials instead of retrying."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/rtsp-sources/{printer}": {
+      "get": {
+        "operationId": "read-rtsp-source",
+        "summary": "One printer's RTSP picture source",
+        "description": "Answers 404 for a printer with no RTSP source and for one the caller may not observe.",
+        "parameters": [
+          {
+            "name": "printer",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The source.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "printer": {
+                      "type": "string"
+                    },
+                    "rtsp_url": {
+                      "type": "string",
+                      "description": "The address with the password masked as xxxxx."
+                    },
+                    "host": {
+                      "type": "string"
+                    },
+                    "has_password": {
+                      "type": "boolean"
+                    },
+                    "last_frame": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "last_error": {
+                      "type": "string"
+                    },
+                    "stopped": {
+                      "type": "boolean",
+                      "description": "The camera refused the login; the source waits for new credentials instead of retrying."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No source for this caller.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "write-rtsp-source",
+        "summary": "Set one printer's RTSP picture source, and (re)start it",
+        "description": "Body: {rtsp_url}. rtsp_url must be rtsp:// or rtsps:// with a host (and on the camera_hosts list when the operator set one); a password sent back as xxxxx keeps the stored one. Requires the caller to operate the printer.",
+        "parameters": [
+          {
+            "name": "printer",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "rtsp_url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "rtsp_url"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The source now running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "printer": {
+                      "type": "string"
+                    },
+                    "rtsp_url": {
+                      "type": "string",
+                      "description": "The address with the password masked as xxxxx."
+                    },
+                    "host": {
+                      "type": "string"
+                    },
+                    "has_password": {
+                      "type": "boolean"
+                    },
+                    "last_frame": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "last_error": {
+                      "type": "string"
+                    },
+                    "stopped": {
+                      "type": "boolean",
+                      "description": "The camera refused the login; the source waits for new credentials instead of retrying."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The address was refused.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller may not operate the printer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete-rtsp-source",
+        "summary": "Stop and forget one printer's RTSP picture source",
+        "description": "The printer goes back to Connect's snapshots of its cameras. Requires the caller to operate the printer.",
+        "parameters": [
+          {
+            "name": "printer",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Forgotten.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller may not operate the printer.",
             "content": {
               "application/json": {
                 "schema": {

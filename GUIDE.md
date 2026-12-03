@@ -1,5 +1,12 @@
 # GUIDE — install and use failure-detector on a Linux server running Prusa Connect Local as a systemd service
 
+> **Cameras since 0.4.0.** A printer with an RTSP-only camera (Buddy3D) gets
+> an RTSP picture source on its Spaghetti tab; the module takes the frames
+> itself with ffmpeg while the printer prints, and needs no grant for that. The built-in feeder (`/feeders`, `feeders.json`), the
+> `camera_snapshot_hosts` option and the HTTP-snapshot fetcher are gone, and
+> `camera-pusher.sh` is legacy. The sections below that describe them are kept
+> as history.
+
 Assumed layout (the one `docs/src/content/docs/install-from-a-release.md` in
 `prusa-connect/` sets up):
 

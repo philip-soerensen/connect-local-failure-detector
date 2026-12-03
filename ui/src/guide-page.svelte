@@ -15,9 +15,11 @@
 
   <h2>How it works</h2>
   <ol>
-    <li>While a printer is printing, camera frames are stored by Connect Local (the camera's
-      own <code>snapshot_every</code> cadence; the extension's built-in feeder can also pull
-      an RTSP camera with the server's <strong>ffmpeg</strong>).</li>
+    <li>While a printer is printing, Connect records its camera's pictures (the camera's own
+      <code>snapshot_every</code> cadence) and the extension scores each one. A camera that
+      only streams RTSP, such as the Buddy3D camera, has no pictures by itself: give the
+      printer an <strong>RTSP picture source</strong> and the extension takes the frames itself
+      with the server's <strong>ffmpeg</strong> (see “Setting up a camera” below).</li>
     <li>Each stored frame is scored by an <strong>on-device AI model</strong>, chosen on the
       extension's settings page or the Spaghetti tab:
       <ul>
@@ -35,6 +37,25 @@
       lets you tune thresholds and the check interval, and shows live statistics.</li>
   </ol>
 
+  <h2>Setting up a camera</h2>
+  <p>A camera Connect already records pictures of (its <code>snapshot_every</code> setting, such as
+    a camera with an HTTP <code>snapshot_url</code>) needs nothing: leave the picture source on
+    <strong>Connect's pictures of the camera</strong>.</p>
+  <p>For a camera that only streams RTSP, such as the Buddy3D camera:</p>
+  <ol>
+    <li>On the printer's <strong>Spaghetti</strong> tab, set <strong>Picture source</strong> to
+      <strong>RTSP address</strong>.</li>
+    <li>Type the address, for example <code>rtsp://192.0.2.10/live</code> for a Buddy3D camera
+      (switch its local stream on in the Prusa app first), or
+      <code>rtsp://user:password@host:554/stream</code>, and click <strong>Save picture source</strong>.</li>
+    <li>While the printer prints, the extension takes one frame per check interval with ffmpeg and
+      scores it; the tab shows when the last frame arrived, or why it did not. A camera that refuses
+      the password is not asked again until the password is saved again, so a camera that locks
+      accounts after failed logins is not locked.</li>
+  </ol>
+  <p>Taking frames needs no permission on the printer; only pausing a print needs the operator
+    grant.</p>
+
   <h2>Credits</h2>
   <ul>
     <li>Detection model “obico”: <a href="https://github.com/TheSpaghettiDetective/TheSpaghettiDetective">TheSpaghettiDetective / Obico</a> (AGPL-3.0)</li>
@@ -46,7 +67,8 @@
     <li>Cameras already registered on this Connect Local instance need nothing extra.</li>
     <li>RTSP-only cameras are pulled with <strong>ffmpeg installed on the server</strong>
       (e.g. <code>apt install ffmpeg</code>); only <code>rtsp://</code>/<code>rtsps://</code>
-      URLs are accepted.</li>
+      addresses are accepted. An administrator can limit the camera hosts with the
+      <code>camera_hosts</code> setting.</li>
   </ul>
 </div>
 
