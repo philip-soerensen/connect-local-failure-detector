@@ -1,4 +1,4 @@
-> **Warning: this project was 100% written by Mistral Vibe.** I have tried to
+> **Warning: this project was 100% vibecoded, mostly by Mistral Vibe.** I have tried to
 > direct it and test as best I can, but consider this potential AI slop and take
 > your precautions. I did it because it was fun, but it should not be shared
 > without this disclaimer. However, it works on my machine!

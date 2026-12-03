@@ -7,7 +7,7 @@
   <h1>Failure Detector — guide</h1>
 
   <blockquote class="warn">
-    <strong>Warning: this project was 100% written by Mistral Vibe.</strong> I have tried to
+    <strong>Warning: this project was 100% vibecoded, mostly by Mistral Vibe.</strong> I have tried to
     direct it and test as best I can, but consider this potential AI slop and take your
     precautions. I did it because it was fun, but it should not be shared without this
     disclaimer. However, it works on my machine!

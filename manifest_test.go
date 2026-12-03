@@ -11,7 +11,7 @@ import (
 )
 
 // TestManifestParses runs the host's own manifest parser over module.yaml, so
-// a manifest the host would refuse fails the build instead of the review.
+// a manifest the host would refuse fails the build instead of at install.
 func TestManifestParses(t *testing.T) {
 	raw, err := os.ReadFile("module.yaml")
 	if err != nil {
@@ -42,7 +42,7 @@ func TestManifestParses(t *testing.T) {
 		}
 		t.Logf("egress: %s", e.Line())
 	}
-	// The review reads the model hosts in the defaults: each built-in model
+	// The model hosts must be readable in the defaults: each built-in model
 	// URL must be visible in module.yaml.
 	for model, b := range builtinModels {
 		for _, u := range []string{b.url, b.prototypesURL} {
