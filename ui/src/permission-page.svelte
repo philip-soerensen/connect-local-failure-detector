@@ -11,7 +11,9 @@
   const origin = window.location.origin;
   // The grant subject is the module instance as kind:name; the namespace is
   // not part of a grant subject, so this is the same on every install.
-  const subject = 'sink:failure-detector';
+  // This module's own principal as the host names it (host.self,
+  // sink:<instance>); a core without it is on the default instance name.
+  const subject = ((heldHost() as any).self as string | undefined) ?? 'sink:failure-detector';
 
   let printers = $state<{ id: string; name: string }[]>([]);
   let error = $state('');
@@ -31,7 +33,7 @@
   });
 
   const grantCmd = (id: string) =>
-    `curl -k -X POST "${origin}/api/v1/grants/device/${id}" \\\n  -H "Authorization: Bearer <pcl_YOUR_TOKEN>" \\\n  -H 'Content-Type: application/json' \\\n  -d '{"relation":"operator","subject":"${subject}"}'`;
+    `curl -X POST "${origin}/api/v1/grants/device/${id}" \\\n  -H "Authorization: Bearer <pcl_YOUR_TOKEN>" \\\n  -H 'Content-Type: application/json' \\\n  -d '{"relation":"operator","subject":"${subject}"}'`;
 
   async function copy(text: string, which: string) {
     try {
@@ -68,7 +70,7 @@
   <h2>2. Grant the module the operator relation on each printer</h2>
   <p>
     Run one command per printer from a terminal that can reach the server
-    (<code>-k</code> because Connect Local serves a self-signed certificate):
+    (if your server uses a self-signed certificate, add <code>--cacert</code> with that certificate, rather than turning verification off with <code>-k</code>):
   </p>
 
   {#if error}<p class="err">could not list printers: {error} — use the placeholder command below</p>{/if}
@@ -84,7 +86,7 @@
       <pre><code>{grantCmd('<printer-id>')}</code></pre>
       <p class="muted">
         Replace <code>&lt;printer-id&gt;</code> with the printer's id — find it in the printer
-        page URL or with <code>curl -k -H "Authorization: Bearer &lt;pcl_YOUR_TOKEN&gt;" "{origin}/api/v1/devices"</code>.
+        page URL or with <code>curl -H "Authorization: Bearer &lt;pcl_YOUR_TOKEN&gt;" "{origin}/api/v1/devices"</code>.
       </p>
     </div>
   {/if}

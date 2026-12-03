@@ -37,10 +37,12 @@ type config struct {
 	TileSizePx int `json:"tile_size_px"`
 	// TileOverlap is the minimum overlap fraction between adjacent tiles.
 	TileOverlap float64 `json:"tile_overlap"`
-	// CameraHosts is an optional comma-separated allowlist of the RTSP
-	// camera hosts the camera feeds may pull from. Empty allows the host a
-	// person who may operate the camera typed into its section.
+	// CameraHosts lists the hosts, comma-separated, an RTSP stream may be
+	// on: the egress module.yaml declares. Empty allows none.
 	CameraHosts string `json:"camera_hosts"`
+	// CameraStreams assigns each printer its RTSP stream: comma-separated
+	// <printer-id>=<host>[:554]/<path> entries (feed.go).
+	CameraStreams string `json:"camera_streams"`
 }
 
 // builtinModels are the reference models the module can download when
@@ -117,6 +119,7 @@ func defaultConfig() config {
 		TileSizePx:         0,
 		TileOverlap:        0.2,
 		CameraHosts:        "",
+		CameraStreams:      "",
 	}
 }
 

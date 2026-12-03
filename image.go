@@ -35,29 +35,29 @@ func preprocess(img image.Image, w, h int) []float32 {
 
 			// Bilinear sample of the four neighbours.
 			var r, g, bl float64
-				for _, c := range [][2]int{{y0, x0}, {y0, x0 + 1}, {y0 + 1, x0}, {y0 + 1, x0 + 1}} {
-					weight := (1 - fy) * (1 - fx)
-					if c[0] != y0 {
-						weight = fy * (1 - fx)
-					}
-					if c[1] != x0 {
-						if c[0] == y0 {
-							weight = (1 - fy) * fx
-						} else {
-							weight = fy * fx
-						}
-					}
-					pr, pg, pb, _ := img.At(b.Min.X+c[1], b.Min.Y+c[0]).RGBA()
-					r += weight * float64(pr>>8)
-					g += weight * float64(pg>>8)
-					bl += weight * float64(pb>>8)
+			for _, c := range [][2]int{{y0, x0}, {y0, x0 + 1}, {y0 + 1, x0}, {y0 + 1, x0 + 1}} {
+				weight := (1 - fy) * (1 - fx)
+				if c[0] != y0 {
+					weight = fy * (1 - fx)
 				}
-
-				idx := y*w + x
-				out[idx] = float32(r / 255.0)
-				out[w*h+idx] = float32(g / 255.0)
-				out[2*w*h+idx] = float32(bl / 255.0)
+				if c[1] != x0 {
+					if c[0] == y0 {
+						weight = (1 - fy) * fx
+					} else {
+						weight = fy * fx
+					}
+				}
+				pr, pg, pb, _ := img.At(b.Min.X+c[1], b.Min.Y+c[0]).RGBA()
+				r += weight * float64(pr>>8)
+				g += weight * float64(pg>>8)
+				bl += weight * float64(pb>>8)
 			}
+
+			idx := y*w + x
+			out[idx] = float32(r / 255.0)
+			out[w*h+idx] = float32(g / 255.0)
+			out[2*w*h+idx] = float32(bl / 255.0)
 		}
+	}
 	return out
 }

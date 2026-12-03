@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,109 +39,54 @@ func TestStoreHistoryAndFrames(t *testing.T) {
 		t.Fatal("path escape not refused")
 	}
 
-	// patch merge + effective
-	b := true
-	iv := 7
-	if _, err := s.setPatch(overridePatch{Enabled: &b, MinIntervalSeconds: &iv}); err != nil {
-		t.Fatal(err)
-	}
-	cfg := s.getPatch().effective(defaultConfig())
-	if !cfg.Enabled || cfg.MinIntervalSeconds != 7 || cfg.PauseOnFailure != false {
-		t.Fatalf("effective wrong: %+v", cfg)
-	}
 	// reload from disk
 	s2 := newStore(dir)
-	if s2.getPatch().Enabled == nil || *s2.getPatch().Enabled != true {
-		t.Fatal("patch not persisted")
-	}
 	if len(s2.listHistory("")) != 2 {
 		t.Fatal("history not persisted")
 	}
 }
 
-// TestPruneKeepsNewestAfterSeqReset guards the bug where a restarted seq made
-// new frame names sort before old ones and pruning deleted the newest frames.
-func TestPruneKeepsNewestAfterSeqReset(t *testing.T) {
+// TestHistoryAndFramesArePerPrinter: each printer keeps its own last
+// maxHistoryLen entries and their frames, so a busy printer never pushes
+// another printer's history out; orphaned frame files are removed, and the
+// newest frame survives a sequence reset.
+func TestHistoryAndFramesArePerPrinter(t *testing.T) {
 	dir := t.TempDir()
 	s := newStore(dir)
-	// Simulate a pre-restart store with 10 frames, seq 5..14.
-	for i := 5; i <= 14; i++ {
-		name := fmt.Sprintf("%06d_%d_%s.jpg", i, int64(1000+i), "p")
-		if err := os.MkdirAll(filepath.Join(dir, framesDir), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, framesDir, name), []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(filepath.Join(dir, framesDir), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	// After a "restart", seq recovered from history would be 14; simulate a
-	// buggy reset by recording with seq forced low, nano newer than all:
-	s.seq = 0
-	s.record(historyEntry{Taken: time.Unix(0, 2000), Printer: "p"}, []byte("new"))
-	// 11 files, cap 10: the oldest by NANO (the seq-5 file, nano 1005) must go.
+	orphan := filepath.Join(dir, framesDir, "000001_1_orphan.jpg")
+	if err := os.WriteFile(orphan, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		s.record(historyEntry{Taken: time.Unix(0, int64(100+i)), Printer: "quiet"}, []byte("q"))
+	}
+	for i := 0; i < 25; i++ {
+		s.record(historyEntry{Taken: time.Unix(0, int64(1000+i)), Printer: "busy"}, []byte("b"))
+	}
+	if got := len(s.listHistory("quiet")); got != 3 {
+		t.Fatalf("the busy printer pushed the quiet one's history out: %d left", got)
+	}
+	if got := len(s.listHistory("busy")); got != maxHistoryLen {
+		t.Fatalf("busy keeps %d entries, want %d", got, maxHistoryLen)
+	}
 	entries, _ := os.ReadDir(filepath.Join(dir, framesDir))
-	if len(entries) != maxFrames {
-		t.Fatalf("want %d frames, have %d", maxFrames, len(entries))
+	if len(entries) != 3+maxFrames {
+		t.Fatalf("%d frame files, want %d", len(entries), 3+maxFrames)
 	}
-	if _, err := os.Stat(filepath.Join(dir, framesDir, "000005_1005_p.jpg")); !os.IsNotExist(err) {
-		t.Fatal("oldest-by-time frame was not pruned")
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatal("an orphaned frame file was kept")
 	}
-	if _, err := os.Stat(filepath.Join(dir, framesDir, "000001_2000_p.jpg")); err != nil {
-		t.Fatal("newest frame (restarted seq) was pruned - the bug")
+	s.seq = 0 // a buggy reset: the newest frame must still be the one kept
+	s.record(historyEntry{Taken: time.Unix(0, 5000), Printer: "busy"}, []byte("newest"))
+	newest := s.listHistory("busy")[0]
+	if b, err := os.ReadFile(filepath.Join(dir, newest.Frame)); err != nil || string(b) != "newest" {
+		t.Fatalf("the newest frame was not kept: %q %v", b, err)
 	}
-	// seq recovery on load
-	s2 := newStore(dir)
-	if s2.seq < 14 {
-		t.Fatalf("seq not recovered from history/frames: %d", s2.seq)
-	}
-}
-
-// TestSetPatchModel guards the dropdown snap-back: model must be persisted in
-// the patch (not just applied in memory), or a re-configure reverts it.
-func TestSetPatchModel(t *testing.T) {
-	dir := t.TempDir()
-	s := newStore(dir)
-	m := "printguard"
-	merged, err := s.setPatch(overridePatch{Model: &m})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if merged.Model == nil || *merged.Model != "printguard" {
-		t.Fatalf("model not merged: %+v", merged)
-	}
-	if s2 := newStore(dir); s2.getPatch().Model == nil || *s2.getPatch().Model != "printguard" {
-		t.Fatal("model not persisted across reload")
-	}
-	bad := "evil"
-	if _, err := s.setPatch(overridePatch{Model: &bad}); err == nil {
-		t.Fatal("invalid model accepted")
-	}
-}
-
-// TestNoteBaseModel: a changed global model clears the tab override; an
-// unchanged one (startup) keeps it.
-func TestNoteBaseModel(t *testing.T) {
-	dir := t.TempDir()
-	s := newStore(dir)
-	m := "obico"
-	if _, err := s.setPatch(overridePatch{Model: &m}); err != nil {
-		t.Fatal(err)
-	}
-	s.noteBaseModel("printguard") // first run records base, keeps tab override
-	if s.getPatch().Model == nil {
-		t.Fatal("tab override cleared on first record")
-	}
-	s.noteBaseModel("printguard") // restart, unchanged: keep override
-	if s.getPatch().Model == nil {
-		t.Fatal("tab override cleared on unchanged restart")
-	}
-	s.noteBaseModel("obico") // global page changed to obico: clear override
-	if s.getPatch().Model != nil {
-		t.Fatal("tab override not cleared after global change")
-	}
-	s2 := newStore(dir)
-	if s2.getPatch().Model != nil {
-		t.Fatal("cleared override not persisted")
+	if s2 := newStore(dir); s2.seq < 25 {
+		t.Fatalf("seq not recovered: %d", s2.seq)
 	}
 }
 

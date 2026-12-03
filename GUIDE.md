@@ -1,11 +1,14 @@
 # GUIDE — install and use failure-detector on a Linux server running Prusa Connect Local as a systemd service
 
-> **Cameras since 0.4.0.** A printer with an RTSP-only camera (Buddy3D) gets
-> an RTSP picture source on its Spaghetti tab; the module takes the frames
-> itself with ffmpeg while the printer prints, and needs no grant for that. The built-in feeder (`/feeders`, `feeders.json`), the
+> **Cameras since 0.4.0.** A printer with an RTSP-only camera (Buddy3D) can
+> take its frames from the RTSP stream an administrator assigns to it in
+> `camera_streams` (see "RTSP cameras" below); the module takes the frames
+> itself while the printer prints, and needs no grant for that. The built-in feeder (`/feeders`, `feeders.json`), the
 > `camera_snapshot_hosts` option and the HTTP-snapshot fetcher are gone, and
-> `camera-pusher.sh` is legacy. The sections below that describe them are kept
-> as history.
+> so is the external frame pusher. The sections below that mention them are
+> kept as history. Where a command below talks to a server with a self-signed
+> certificate, pass that certificate with `--cacert`; do not turn TLS
+> verification off.
 
 Assumed layout (the one `docs/src/content/docs/install-from-a-release.md` in
 `prusa-connect/` sets up):
@@ -67,7 +70,7 @@ plus `config.d/setup.yaml` (the wizard's file) and `config.d/resources.json` —
 ```yaml
 core:
   modules_local:
-    github.com/frenchvibes/failure-detector: /opt/failure-detector-release
+    github.com/philip-soerensen/connect-local-failure-detector: /opt/failure-detector-release
 ```
 
 (verified against `internal/app/config/load.go` in prusa-connect: `Load` reads
@@ -106,7 +109,7 @@ written to the machine-owned overlay `config.d/resources.json`):
 
 ```sh
 sudo /var/lib/prusa-connect/bin/prusa-connect \
-  module add github.com/frenchvibes/failure-detector@0.2.0 \
+  module add github.com/philip-soerensen/connect-local-failure-detector@0.4.4 \
   -config /etc/prusa-connect/config.yaml \
   -from /opt/failure-detector-release \
   -settings /etc/prusa-connect/failure-detector-settings.json \
@@ -116,7 +119,7 @@ sudo /var/lib/prusa-connect/bin/prusa-connect \
 `-approve` writes the requested `permissions`/`events` and the org-level grant
 (`viewer` for `observe`, which also carries `read_storage`), and switches the
 instance on. The namespace is derived from the module path:
-`com.github.aux.frenchvibes.failure-detector`.
+`com.github.aux.philip-soerensen.connect-local-failure-detector`.
 
 ```sh
 sudo systemctl restart prusa-connect
@@ -124,7 +127,7 @@ sudo journalctl -u prusa-connect -f        # watch the module download the model
 ```
 
 The module's routes are mounted at
-`/api/v1/modules/com.github.aux.frenchvibes.failure-detector/`.
+`/api/v1/modules/com.github.aux.philip-soerensen.connect-local-failure-detector/`.
 
 ## 3. Attach the Buddy3D camera to the printer
 
@@ -132,10 +135,10 @@ The Buddy3D camera is a first-class camera resource bound to a printer with
 the `printer` config key (the printer's grants are copied onto the camera).
 Add it once you have a bearer token (`$TOKEN`) and the printer's device id
 (`GET /api/v1/devices`). The API is on `https://<server>:8080` (TLS, self-signed
-→ `curl -k`):
+→ `curl --cacert <server-certificate>`):
 
 ```sh
-curl -k -X PUT "https://<server>:8080/api/v1/cameras/buddy-cam" \
+curl --cacert <server-certificate> -X PUT "https://<server>:8080/api/v1/cameras/buddy-cam" \
   -H "Authorization: Bearer $TOKEN" \
   -H "If-None-Match: *" \
   -H "Content-Type: application/json" \
@@ -161,19 +164,35 @@ On a `generic` camera, `stream_url` (rtsp://) feeds only the live view, and the
 event is exactly what failure-detector consumes.
 
 The Buddy3D camera exposes RTSP only (port 554; no HTTP port), so there is no
-`snapshot_url` to poll. Instead a tiny pusher grabs one frame from RTSP with
-ffmpeg and PUTs it:
+`snapshot_url` to poll. Give the printer an RTSP picture source instead; the
+module takes the frames itself.
 
-```sh
-# ~/.local/bin/camera-pusher.sh — see camera-pusher.sh in this repo.
-# Token comes from ~/.config/camera-pusher.env (CONNECT_TOKEN=..., chmod 600).
-# Install as a systemd *user* timer (no sudo needed):
-mkdir -p ~/.config/systemd/user
-cp camera-pusher.service camera-pusher.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now camera-pusher.timer   # pushes a frame every 30 s
-sudo loginctl enable-linger $USER                    # so it survives reboot w/o login
+### RTSP cameras
+
+An administrator assigns each printer its stream on the extension's settings
+(Settings, Extensions):
+
+```yaml
+camera_hosts: 192.168.1.100
+camera_streams: <printer-id>=192.168.1.100/live
 ```
+
+Several entries are comma-separated. A stream is `<host>/<path>` (or
+`<host>:554/<path>`, or a full `rtsp://` address) with no user name or
+password; its host must be in `camera_hosts`, which is the egress the
+manifest declares. On the printer's Spaghetti tab, a person who may operate
+the printer then chooses **RTSP stream** and types the camera's user name and
+password (both empty for a camera without a login, such as the Buddy3D camera
+with its local stream switched on in the Prusa app). Nobody picks a host or a
+path on a tab.
+
+While the printer prints, the module reads the stream itself (RTSP over TCP
+to that host on port 554, Digest login only, following no redirect), has
+ffmpeg decode one keyframe per check interval from a pipe, and scores it like
+a snapshot. The user names and passwords are kept in `rtsp-sources.json` in
+the module's data directory and are shown only as `xxxxx`. A camera that
+refuses the login is not asked again until other credentials are saved, and
+then, while the extension runs, not within five minutes of the refusal.
 
 To change the camera later, quote the version from `GET /api/v1/camera-settings`
 in `If-Match` (e.g. `-H 'If-Match: "5"'`) and send the full config — a partial
@@ -194,33 +213,30 @@ instance, so only touch declared keys).
 ```sh
 # module status (per-printer frames, detections, smoothed probability, alerting)
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://127.0.0.1:8080/api/v1/modules/com.github.aux.frenchvibes.failure-detector/status"
+  "http://127.0.0.1:8080/api/v1/modules/com.github.aux.philip-soerensen.connect-local-failure-detector/status"
 
 # effective config
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://127.0.0.1:8080/api/v1/modules/com.github.aux.frenchvibes.failure-detector/config"
+  "http://127.0.0.1:8080/api/v1/modules/com.github.aux.philip-soerensen.connect-local-failure-detector/config"
 
-# alert events on the stream (event type com.github.aux.frenchvibes.failure-detector/failure.alert)
+# alert events on the stream (event type com.github.aux.philip-soerensen.connect-local-failure-detector/failure.alert)
 curl -N -H "Authorization: Bearer $TOKEN" \
-  "http://127.0.0.1:8080/api/v1/events?types=com.github.aux.frenchvibes.failure-detector/failure.alert"
+  "http://127.0.0.1:8080/api/v1/events?types=com.github.aux.philip-soerensen.connect-local-failure-detector/failure.alert"
 
 # module logs
 sudo journalctl -u prusa-connect -f | grep -i failure
 ```
 
-An alert payload looks like:
+An alert payload is:
 
 ```json
-{
-  "printer": "<device-id>",
-  "camera": "buddy3d",
-  "smoothed": 0.63,
-  "max_confidence": 0.91,
-  "detections": [{"class": "failure", "confidence": 0.91, "bbox": [x, y, w, h]}],
-  "snapshot": "<storage path of the JPEG>",
-  "taken": "2026-11-17T12:00:00Z"
-}
+{"alert": "failure_suspected"}
 ```
+
+The host delivers a module's events to every viewer of the module, whatever
+printers they may see, so the alert names no printer, camera, score or time.
+`GET /status` and the Spaghetti tab, which check the caller, say which
+printer alerts.
 
 ## 6. Tuning
 
@@ -243,7 +259,7 @@ An alert payload looks like:
 ```sh
 # rebuild the release, bump `version` in module.yaml, re-copy, then:
 sudo /var/lib/prusa-connect/bin/prusa-connect \
-  module add github.com/frenchvibes/failure-detector@0.2.0 \
+  module add github.com/philip-soerensen/connect-local-failure-detector@0.4.4 \
   -config /etc/prusa-connect/config.yaml -from /opt/failure-detector-release -approve
 sudo /var/lib/prusa-connect/bin/prusa-connect \
   module remove failure-detector -config /etc/prusa-connect/config.yaml
@@ -267,16 +283,16 @@ sudo /var/lib/prusa-connect/bin/prusa-connect \
 - Set `model_url`/`model_sha256` in the card's settings pane; without them the
   module runs but logs `model_url is not set` on each snapshot.
 - The module's routes mount at
-  `/api/v1/modules/com.github.aux.frenchvibes.failure-detector/` on whatever
+  `/api/v1/modules/com.github.aux.philip-soerensen.connect-local-failure-detector/` on whatever
   port/TLS the server serves (check `journalctl -u prusa-connect` for
-  `serving api=...`; e.g. `https://<server>:8080`, self-signed cert → `curl -k`).
+  `serving api=...`; e.g. `https://<server>:8080`, self-signed cert → `curl --cacert <server-certificate>`).
 
 ## 0.2.0 — the "Spaghetti" tab on the printer page
 
 0.2.0 adds the module's browser half: a **device-tab** contributed as
 `ui.contributes.device_tab: [{id: spaghetti, title: Spaghetti}]`, so every
 printer's page gets a **Spaghetti** tab next to Files / Camera / Printer /
-History at `/printers/<id>/com.github.aux.frenchvibes.failure-detector.spaghetti`.
+History at `/printers/<id>/com.github.aux.philip-soerensen.connect-local-failure-detector.spaghetti`.
 
 The tab offers, per printer:
 
@@ -317,8 +333,8 @@ while stopped: `module add github.com/frenchvibes/failure-detector@0.2.0 -config
   a printer — so a module restart mid-print no longer disables detection for
   the rest of the print.
 - On the running 0.2.0 the interval was already set to 30 at run time:
-  `curl -k -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-   -d '{"min_interval_seconds":30}' https://<server>:8080/api/v1/modules/com.github.aux.frenchvibes.failure-detector/settings`
+  `curl --cacert <server-certificate> -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+   -d '{"min_interval_seconds":30}' https://<server>:8080/api/v1/modules/com.github.aux.philip-soerensen.connect-local-failure-detector/settings`
   (persisted in the module's data dir, survives restarts).
 
 Install 0.2.1 the same way as 0.2.0 (copy over `/opt/failure-detector-release`,
@@ -432,9 +448,9 @@ printer's **Spaghetti** tab → "Camera source (this printer)" → set **Camera*
 (`buddy-cam`) and **RTSP URL** (`rtsp://<camera-ip>/live`) → Save. Or via API:
 
 ```sh
-curl -k -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+curl --cacert <server-certificate> -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"printer":"<device-id>","camera":"buddy-cam","rtsp_url":"rtsp://<camera-ip>/live"}' \
-  https://<server>:8080/api/v1/modules/com.github.aux.frenchvibes.failure-detector/feeders
+  https://<server>:8080/api/v1/modules/com.github.aux.philip-soerensen.connect-local-failure-detector/feeders
 ```
 
 It is persisted per printer (`feeders.json` in the module data dir) and the feeder

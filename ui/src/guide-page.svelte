@@ -1,6 +1,7 @@
 <script lang="ts">
   // The Guide page: a compact how-it-works for a new user, in the extension's
   // own sidebar entry. No props: the route is the whole context.
+  import StreamHints from './stream-hints.svelte';
 </script>
 
 <div class="page">
@@ -34,7 +35,9 @@
       (default 0.4) the print is paused — <em>only if the operator grant exists</em>
       (see the “Operator permission” page).</li>
     <li>The Spaghetti tab on each printer's page shows the last 10 scored frames with photos,
-      lets you tune thresholds and the check interval, and shows live statistics.</li>
+      lets you tune this printer's thresholds, check interval, detection and pausing (each
+      applies to that printer only), and shows live statistics. The model applies to every
+      printer, so changing it needs permission to operate the extension itself.</li>
   </ol>
 
   <h2>Setting up a camera</h2>
@@ -43,18 +46,28 @@
     <strong>Connect's pictures of the camera</strong>.</p>
   <p>For a camera that only streams RTSP, such as the Buddy3D camera:</p>
   <ol>
+    <li>An administrator assigns the printer its stream on the extension's settings (Settings,
+      Extensions): <code>&lt;printer-id&gt;=&lt;camera host&gt;/&lt;path&gt;</code> in
+      <code>camera_streams</code>, for example <code>&lt;printer-id&gt;=192.168.1.100/live</code> for a
+      Buddy3D camera, and the camera host in <code>camera_hosts</code>; several entries are separated
+      by commas. The Spaghetti tab shows the exact entry for its printer. The extension connects to no
+      other camera, on port 554 only, and follows no redirect.</li>
     <li>On the printer's <strong>Spaghetti</strong> tab, set <strong>Picture source</strong> to
-      <strong>RTSP address</strong>.</li>
-    <li>Type the address, for example <code>rtsp://192.0.2.10/live</code> for a Buddy3D camera
-      (switch its local stream on in the Prusa app first), or
-      <code>rtsp://user:password@host:554/stream</code>, and click <strong>Save picture source</strong>.</li>
-    <li>While the printer prints, the extension takes one frame per check interval with ffmpeg and
-      scores it; the tab shows when the last frame arrived, or why it did not. A camera that refuses
-      the password is not asked again until the password is saved again, so a camera that locks
-      accounts after failed logins is not locked.</li>
+      <strong>RTSP stream</strong>, type the camera's user name and password (leave both empty for
+      a Buddy3D camera, with its local stream switched on in the Prusa app) and click
+      <strong>Save picture source</strong>. A saved user name or password is shown as xxxxx.</li>
+    <li>While the printer prints, the extension takes one frame per check interval (it reads the
+      camera's H.264 or H.265 stream itself, logs in with Digest only, and ffmpeg only decodes one
+      keyframe) and scores it; the tab shows when the last frame arrived, or why it did not. A
+      camera that refuses the login is not asked again until other credentials are saved, and then
+      not within five minutes, which keeps a camera that locks accounts after failed logins from
+      being locked.</li>
   </ol>
   <p>Taking frames needs no permission on the printer; only pausing a print needs the operator
     grant.</p>
+
+  <h3>Suggested settings</h3>
+  <StreamHints />
 
   <h2>Credits</h2>
   <ul>
@@ -66,9 +79,8 @@
   <ul>
     <li>Cameras already registered on this Connect Local instance need nothing extra.</li>
     <li>RTSP-only cameras are pulled with <strong>ffmpeg installed on the server</strong>
-      (e.g. <code>apt install ffmpeg</code>); only <code>rtsp://</code>/<code>rtsps://</code>
-      addresses are accepted. An administrator can limit the camera hosts with the
-      <code>camera_hosts</code> setting.</li>
+      (e.g. <code>apt install ffmpeg</code>); only the stream <code>camera_streams</code> assigns to
+      a printer is used, on port 554, on a host listed in <code>camera_hosts</code>.</li>
   </ul>
 </div>
 

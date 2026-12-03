@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,9 +34,10 @@ type app struct {
 	base     atomic.Value // config, as the host delivered it
 	store    *store
 
-	mu     sync.Mutex
-	states map[string]*printerState
-	access *accessapi.Client
+	mu      sync.Mutex
+	states  map[string]*printerState
+	scoring map[string]bool // printers whose frame is being scored
+	access  *accessapi.Client
 
 	// detMu guards the model/detector cache separately from mu: loading the
 	// model downloads it over the network and must not block /status.
@@ -45,6 +47,13 @@ type app struct {
 	modelBroken bool // the model file itself failed to parse; only a new download can fix it
 	modelOn     bool
 	detector    *detector
+	// detKey names the model settings the cached detector was made from: a
+	// reconfigure that changes them drops it.
+	detKey string
+	// detFailed is when loading the model last failed: a failed download is
+	// not tried again for modelRetry, so a mismatched checksum or a slow
+	// link does not download hundreds of megabytes per frame.
+	detFailed time.Time
 
 	// storeMu guards the store pointer while plugin.configure sets it.
 	storeMu sync.Mutex
@@ -64,11 +73,12 @@ type app struct {
 func newApp() *app {
 	a := &app{
 		states:   map[string]*printerState{},
+		scoring:  map[string]bool{},
 		inflight: make(chan struct{}, 2),
 	}
 	a.rtsp = newRTSPSources(rtspHooks{
 		want: func(ctx context.Context, printer string) bool {
-			cfg := a.settings.load()
+			cfg := a.cfgFor(printer)
 			if !cfg.Enabled {
 				return false
 			}
@@ -86,9 +96,10 @@ func newApp() *app {
 			if bus == nil || devices == nil {
 				return
 			}
-			a.scoreFrame(ctx, bus, devices, frameIn{Printer: printer, Camera: "rtsp", Taken: time.Now(), Bytes: jpeg})
+			a.scoreFrame(ctx, bus, devices, frameIn{Printer: printer, Camera: rtspCamera, Taken: time.Now(), Bytes: jpeg})
 		},
-		hosts: func() []string { return splitHosts(a.settings.load().CameraHosts) },
+		hosts:   func() []string { return splitHosts(a.settings.load().CameraHosts) },
+		streams: func() []string { return splitHosts(a.settings.load().CameraStreams) },
 	})
 	return a
 }
@@ -145,14 +156,24 @@ func (a *app) configure(ctx context.Context, held config, dataDir string) error 
 	if held.TileOverlap != 0 {
 		cfg.TileOverlap = held.TileOverlap
 	}
-	if held.CameraHosts != "" {
-		cfg.CameraHosts = held.CameraHosts
-	}
+	cfg.CameraHosts = held.CameraHosts
+	cfg.CameraStreams = held.CameraStreams
 	cfg.PauseOnFailure = held.PauseOnFailure
 	cfg.DetectOnlyPrinting = held.DetectOnlyPrinting
 	cfg.Enabled = held.Enabled
 	if cfg.Threshold <= 0 || cfg.Threshold > 1 {
 		return fmt.Errorf("failure-detector: threshold %v is outside (0, 1]", cfg.Threshold)
+	}
+	for key, v := range map[string]float64{"nms": cfg.NMS, "alert_threshold": cfg.AlertThreshold, "pause_threshold": cfg.PauseThreshold} {
+		if v <= 0 || v > 1 {
+			return fmt.Errorf("failure-detector: %s %v is outside (0, 1]", key, v)
+		}
+	}
+	if cfg.MinIntervalSeconds < minPrinterInterval || cfg.MinIntervalSeconds > 86400 {
+		return fmt.Errorf("failure-detector: min_interval_seconds %v is outside [%d, 86400]", cfg.MinIntervalSeconds, minPrinterInterval)
+	}
+	if cfg.MaxFrameBytes <= 0 || cfg.MaxFrameBytes > 8<<20 {
+		return fmt.Errorf("failure-detector: max_frame_bytes %v is outside (0, 8388608]", cfg.MaxFrameBytes)
 	}
 	if cfg.Smoothing <= 0 || cfg.Smoothing > 1 {
 		return fmt.Errorf("failure-detector: smoothing %v is outside (0, 1]", cfg.Smoothing)
@@ -163,48 +184,36 @@ func (a *app) configure(ctx context.Context, held config, dataDir string) error 
 	if cfg.TileOverlap < 0 || cfg.TileOverlap >= 0.95 {
 		return fmt.Errorf("failure-detector: tile_overlap %v is outside [0, 0.95)", cfg.TileOverlap)
 	}
+	// The model files come over HTTPS only: their hosts are what the
+	// manifest declares, and a pinned sha256 is no reason to fetch in clear.
+	for key, u := range map[string]string{"model_url": cfg.ModelURL, "prototypes_url": cfg.PrototypesURL} {
+		if u != "" && !isHTTPS(u) {
+			return fmt.Errorf("failure-detector: %s %q is not an https:// address", key, u)
+		}
+	}
 	a.base.Store(cfg)
-	a.dataDir = dataDir
+	// A reconfigure keeps the store of the same data directory, so a write
+	// in flight on it is not lost.
 	a.storeMu.Lock()
-	a.store = newStore(dataDir)
+	st := a.store
+	if st == nil || a.dataDir != dataDir {
+		st = newStore(dataDir)
+	}
+	a.dataDir = dataDir
+	a.store = st
 	a.storeMu.Unlock()
 	a.rtsp.load(dataDir)
-	if legacy := a.store.allFeeders(); len(legacy) > 0 {
+	if legacy := st.allFeeders(); len(legacy) > 0 {
 		slog.WarnContext(ctx, "the built-in feeder of 0.3.x is retired: set an RTSP picture source for each printer it fed on the Spaghetti tab", "printers", len(legacy))
 	}
-	// A model changed on the global settings page clears the Spaghetti-tab
-	// override, so both pages edit the same option (last writer wins).
-	a.store.noteBaseModel(cfg.Model)
-	a.settings.held.Store(a.store.getPatch().effective(cfg))
+	// The server-wide settings are the extension's options alone, which only
+	// whoever may configure the extension changes (its settings page). What
+	// earlier releases stored from a printer's tab in runtime.json is no
+	// longer applied: run-time changes are per printer (printer-overrides).
+	a.settings.held.Store(overridePatch{}.effective(cfg))
 	slog.InfoContext(ctx, "configured", "data_dir", dataDir, "threshold", cfg.Threshold,
 		"alert_threshold", cfg.AlertThreshold, "pause_on_failure", cfg.PauseOnFailure)
 	return nil
-}
-
-// setOverride merges a run-time patch from the UI and re-derives the effective
-// config.
-func (a *app) setOverride(p overridePatch) (overridePatch, error) {
-	if a.store == nil {
-		return overridePatch{}, fmt.Errorf("failure-detector: no data directory granted")
-	}
-	merged, err := a.store.setPatch(p)
-	if err != nil {
-		return merged, err
-	}
-	if v := a.base.Load(); v != nil {
-		old := a.settings.load()
-		cfg := merged.effective(v.(config))
-		a.settings.held.Store(cfg)
-		// A model or tiling change invalidates the cached detector.
-		if old.Model != cfg.Model || old.TileSizePx != cfg.TileSizePx || old.TileOverlap != cfg.TileOverlap {
-			a.detMu.Lock()
-			a.detector = nil
-			a.modelErr = ""
-			a.modelBroken = false
-			a.detMu.Unlock()
-		}
-	}
-	return merged, nil
 }
 
 // watch subscribes to the event stream and dispatches events. It retries a
@@ -330,11 +339,26 @@ func (a *app) onSnapshot(ctx context.Context, bus *busapi.Client, files *storage
 	if a.rtsp.has(printer) {
 		return
 	}
-	cfg := a.settings.load()
+	cfg := a.cfgFor(printer)
 	if !cfg.Enabled {
 		return
 	}
 	if snap.Bytes <= 0 || snap.Bytes > cfg.MaxFrameBytes {
+		return
+	}
+	// Cheap checks first, and a bound on the reads in flight: each read
+	// holds up to max_frame_bytes, and snapshots of many cameras arrive at
+	// once. A frame that finds no slot is dropped; the next one comes.
+	if cfg.DetectOnlyPrinting && !a.printingNow(ctx, devices, printer) {
+		return
+	}
+	if !a.throttleDue(printer, cfg) {
+		return
+	}
+	select {
+	case snapReads <- struct{}{}:
+		defer func() { <-snapReads }()
+	default:
 		return
 	}
 	f, err := files.Open(ctx, storageapi.Target{Storage: snap.Storage, Path: snap.Path})
@@ -364,7 +388,7 @@ func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *devic
 			slog.ErrorContext(ctx, "frame scoring panicked", "printer", printer, "panic", r)
 		}
 	}()
-	cfg := a.settings.load()
+	cfg := a.cfgFor(printer)
 	if !cfg.Enabled {
 		return
 	}
@@ -375,6 +399,20 @@ func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *devic
 		return
 	}
 
+	// One detection per printer at a time, so one printer cannot hold
+	// every detection slot.
+	a.mu.Lock()
+	if a.scoring[printer] {
+		a.mu.Unlock()
+		return
+	}
+	a.scoring[printer] = true
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		delete(a.scoring, printer)
+		a.mu.Unlock()
+	}()
 	select {
 	case a.inflight <- struct{}{}:
 		defer func() { <-a.inflight }()
@@ -414,6 +452,13 @@ func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *devic
 		return
 	}
 
+	// A small file may declare a huge image: check the size it declares
+	// before decoding, so one frame cannot take the module's memory.
+	if conf, _, err := image.DecodeConfig(bytesReader(buf)); err != nil || conf.Width <= 0 || conf.Height <= 0 ||
+		conf.Width > maxFrameSide || conf.Height > maxFrameSide || conf.Width*conf.Height > maxFramePixels {
+		slog.WarnContext(ctx, "a frame is not an image of a size this module decodes", "printer", printer)
+		return
+	}
 	img, _, err := image.Decode(bytesReader(buf))
 	if err != nil {
 		slog.WarnContext(ctx, "a snapshot is not a decodable image", "path", in.Path, "error", err)
@@ -433,8 +478,8 @@ func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *devic
 		"took", took.String(), "max_confidence", maxConf, "detections", len(dets),
 		"smoothed", a.smoothedOf(printer))
 
-	if a.store != nil {
-		a.store.record(historyEntry{
+	if st := a.getStore(); st != nil {
+		st.record(historyEntry{
 			Taken:        in.Taken,
 			Printer:      printer,
 			Camera:       in.Camera,
@@ -447,16 +492,13 @@ func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *devic
 	}
 
 	if alerting {
-		payload := map[string]any{
-			"printer":        printer,
-			"camera":         in.Camera,
-			"smoothed":       a.smoothedOf(printer),
-			"max_confidence": maxConf,
-			"detections":     dets,
-			"snapshot":       in.Path,
-			"taken":          in.Taken.UTC(),
-		}
-		if err := bus.Emit(ctx, "alert", "printer/"+printer, payload); err != nil {
+		// The host delivers a module's events to every viewer of the
+		// module, whatever printers they may see, so the event names no
+		// printer, camera, score or time: it only says that a printer this
+		// module watches alerts. Which one, and how sure, is read from the
+		// routes, which check the caller.
+		payload := map[string]any{"alert": "failure_suspected"}
+		if err := bus.Emit(ctx, "alert", "", payload); err != nil {
 			slog.WarnContext(ctx, "an alert could not be published", "error", err)
 		}
 		slog.InfoContext(ctx, "failure detected", "printer", printer,
@@ -474,27 +516,50 @@ func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *devic
 	}
 }
 
-// getDetector loads the model once and caches it.
+// modelRetry is how long a failed model download or load waits before the
+// next try.
+const modelRetry = 10 * time.Minute
+
+// detectorKey names the settings a detector is made from.
+func detectorKey(cfg config) string {
+	return strings.Join([]string{cfg.Model, cfg.ModelURL, cfg.ModelSHA256, cfg.PrototypesURL, cfg.PrototypesSHA256,
+		strconv.Itoa(cfg.TileSizePx), strconv.FormatFloat(cfg.TileOverlap, 'g', -1, 64)}, "|")
+}
+
+// getDetector loads the model once and caches it, until the model settings
+// change.
 func (a *app) getDetector(ctx context.Context, cfg config) (*detector, error) {
 	a.detMu.Lock()
 	defer a.detMu.Unlock()
+	if key := detectorKey(cfg); key != a.detKey {
+		// Other model settings: whatever was loaded or failed before is
+		// for the old ones.
+		a.detKey = key
+		a.detector, a.model, a.modelOn = nil, nil, false
+		a.modelBroken, a.modelErr, a.detFailed = false, "", time.Time{}
+	}
 	if a.detector != nil {
 		return a.detector, nil
 	}
 	if a.modelBroken {
 		return nil, fmt.Errorf("%s", a.modelErr)
 	}
+	if !a.detFailed.IsZero() && time.Since(a.detFailed) < modelRetry {
+		return nil, fmt.Errorf("%s (tried again after %s)", a.modelErr, a.detFailed.Add(modelRetry).UTC().Format(time.RFC3339))
+	}
 	path, err := a.ensureModel(ctx, cfg)
 	if err != nil {
-		// A failed download is transient: report it in /status but retry on
-		// the next frame instead of disabling detection until a restart.
-		a.modelErr = err.Error()
+		// A failed download is transient: report it in /status and try
+		// again after modelRetry, instead of disabling detection until a
+		// restart or downloading again for every frame.
+		a.modelErr = a.publicError(err)
+		a.detFailed = time.Now()
 		return nil, err
 	}
 	m, err := loadONNX(path)
 	if err != nil {
 		a.modelBroken = true
-		a.modelErr = err.Error()
+		a.modelErr = a.publicError(err)
 		return nil, err
 	}
 	a.model = m
@@ -503,43 +568,40 @@ func (a *app) getDetector(ctx context.Context, cfg config) (*detector, error) {
 	if det.pg {
 		protoPath, err := a.ensurePrototypes(ctx, cfg)
 		if err != nil {
-			a.modelErr = err.Error()
+			a.modelErr = a.publicError(err)
+			a.detFailed = time.Now()
 			return nil, err
 		}
 		protos, err := loadPrototypes(protoPath)
 		if err != nil {
 			a.modelBroken = true
-			a.modelErr = err.Error()
+			a.modelErr = a.publicError(err)
 			return nil, err
 		}
 		det.prototypes = protos
 	}
 	a.detector = det
-	a.modelErr = ""
+	a.modelErr, a.detFailed = "", time.Time{}
 	slog.InfoContext(ctx, "model loaded", "model", cfg.Model, "path", path, "nodes", len(m.nodes), "inputs", m.inputShape())
 	return a.detector, nil
 }
 
 // ensurePrototypes downloads the PrintGuard prototype file next to the model.
 func (a *app) ensurePrototypes(ctx context.Context, cfg config) (string, error) {
-	dir := a.dataDir
+	// Files go only into the data directory the operator granted.
+	dir := a.getDataDir()
 	if dir == "" {
-		cache, err := os.UserCacheDir()
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(cache, "failure-detector")
+		return "", fmt.Errorf("failure-detector: the extension was granted no data directory")
 	}
 	path := filepath.Join(dir, "prototypes.json")
+	if cfg.PrototypesSHA256 == "" {
+		return "", fmt.Errorf("failure-detector: prototypes_sha256 is not set: set it together with a third-party prototypes_url")
+	}
 	if _, err := os.Stat(path); err == nil {
-		if cfg.PrototypesSHA256 != "" {
-			if err := verifySHA256(path, cfg.PrototypesSHA256); err != nil {
-				slog.WarnContext(ctx, "the cached prototypes do not match the configured sha256; downloading them again", "path", path, "error", err)
-				if rmErr := os.Remove(path); rmErr != nil {
-					return "", rmErr
-				}
-			} else {
-				return path, nil
+		if err := verifySHA256(path, cfg.PrototypesSHA256); err != nil {
+			slog.WarnContext(ctx, "the cached prototypes do not match the configured sha256; downloading them again", "error", err)
+			if rmErr := os.Remove(path); rmErr != nil {
+				return "", rmErr
 			}
 		} else {
 			return path, nil
@@ -560,13 +622,10 @@ func (a *app) ensureModel(ctx context.Context, cfg config) (string, error) {
 	if cfg.ModelURL == "" {
 		return "", fmt.Errorf("model_url is not set; configure it in the instance's config block (see GUIDE.md)")
 	}
-	dir := a.dataDir
+	// Files go only into the data directory the operator granted.
+	dir := a.getDataDir()
 	if dir == "" {
-		cache, err := os.UserCacheDir()
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(cache, "failure-detector")
+		return "", fmt.Errorf("failure-detector: the extension was granted no data directory")
 	}
 	path := filepath.Join(dir, "model.onnx")
 	if _, err := os.Stat(path); err == nil {
@@ -592,19 +651,29 @@ func (a *app) ensureModel(ctx context.Context, cfg config) (string, error) {
 
 // downloadVerified fetches url into path (via a .part sibling) and checks the
 // sha256 when one is configured.
+//
+// Every file must have a pinned sha256: without one nothing is fetched, so
+// no unverified bytes are ever loaded.
 func downloadVerified(ctx context.Context, url, path, sha string) error {
-	slog.InfoContext(ctx, "downloading", "url", url, "path", path)
+	if sha == "" {
+		return fmt.Errorf("failure-detector: no sha256 is set for %s: set model_sha256 (or prototypes_sha256) together with a third-party URL", safeURL(url))
+	}
+	slog.InfoContext(ctx, "downloading", "url", safeURL(url), "path", filepath.Base(path))
 	req, err := newGet(ctx, url)
 	if err != nil {
 		return err
 	}
 	defer req.Close()
 	tmp := path + ".part"
-	f, err := os.Create(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, req); err != nil {
+	n, err := io.Copy(f, io.LimitReader(req, maxDownload+1))
+	if err == nil && n > maxDownload {
+		err = fmt.Errorf("failure-detector: %s is larger than %d bytes", safeURL(url), maxDownload)
+	}
+	if err != nil {
 		f.Close()
 		os.Remove(tmp)
 		return err
@@ -613,11 +682,9 @@ func downloadVerified(ctx context.Context, url, path, sha string) error {
 		os.Remove(tmp)
 		return err
 	}
-	if sha != "" {
-		if err := verifySHA256(tmp, sha); err != nil {
-			os.Remove(tmp)
-			return err
-		}
+	if err := verifySHA256(tmp, sha); err != nil {
+		os.Remove(tmp)
+		return err
 	}
 	return os.Rename(tmp, path)
 }
@@ -730,6 +797,41 @@ func (a *app) printingNow(ctx context.Context, devices *deviceapi.Client, printe
 }
 
 // throttle reports whether a frame of this camera may be processed now.
+// publicError is err as /status shows it: without the server's data path.
+func (a *app) publicError(err error) string {
+	msg := err.Error()
+	if dir := a.getDataDir(); dir != "" {
+		msg = strings.ReplaceAll(msg, dir, "<data>")
+	}
+	return msg
+}
+
+// getStore is the store plugin.configure set, nil before.
+func (a *app) getStore() *store {
+	a.storeMu.Lock()
+	defer a.storeMu.Unlock()
+	return a.store
+}
+
+// getDataDir is the data directory plugin.configure set, empty before.
+func (a *app) getDataDir() string {
+	a.storeMu.Lock()
+	defer a.storeMu.Unlock()
+	return a.dataDir
+}
+
+// snapReads bounds the snapshot reads in flight.
+var snapReads = make(chan struct{}, 2)
+
+// throttleDue reports, without taking it, whether the printer's next check
+// is due.
+func (a *app) throttleDue(printer string, cfg config) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s, ok := a.states[printer]
+	return !ok || time.Since(s.lastFrame) >= time.Duration(a.intervalFor(printer, cfg))*time.Second
+}
+
 func (a *app) throttle(printer string, cfg config) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -747,9 +849,26 @@ func (a *app) throttle(printer string, cfg config) bool {
 
 // intervalFor is the check interval for one printer: the per-printer override
 // from the Spaghetti tab when set, else the global min_interval_seconds default.
+// cfgFor is the settings that apply to one printer: the server-wide ones
+// with that printer's own (enabled, pause_on_failure, thresholds) over them.
+func (a *app) cfgFor(printer string) config {
+	cfg := a.settings.load()
+	a.storeMu.Lock()
+	st := a.store
+	a.storeMu.Unlock()
+	if st != nil {
+		if o, ok := st.printerOverrideOf(printer); ok {
+			cfg = o.apply(cfg)
+		}
+	}
+	return cfg
+}
+
 func (a *app) intervalFor(printer string, cfg config) int {
-	if ov, ok := a.store.printerOverrideOf(printer); ok && ov.IntervalSeconds != nil {
-		return *ov.IntervalSeconds
+	if ov, ok := a.getStore().printerOverrideOf(printer); ok && ov.IntervalSeconds != nil {
+		// Never more often than the server-wide default (see
+		// POST /printer-settings), also for a value stored before.
+		return max(*ov.IntervalSeconds, cfg.MinIntervalSeconds)
 	}
 	return cfg.MinIntervalSeconds
 }
@@ -757,7 +876,7 @@ func (a *app) intervalFor(printer string, cfg config) int {
 // update folds one frame's max confidence into the EWMA and reports whether
 // the alert and pause thresholds are crossed.
 func (a *app) update(printer string, maxConf float64, nDets int) (alerting, paused bool) {
-	cfg := a.settings.load()
+	cfg := a.cfgFor(printer)
 	s := a.state(printer)
 	a.mu.Lock()
 	defer a.mu.Unlock()

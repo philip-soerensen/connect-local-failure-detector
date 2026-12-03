@@ -2,14 +2,14 @@
 # it out of the release and writes one resource declaration from it.
 #
 # The namespace is absent on purpose: the host derives it from the module path
-# the operator installs from (github.com/frenchvibes/failure-detector becomes
-# com.github.aux.frenchvibes.failure-detector).
+# the operator installs from (github.com/philip-soerensen/connect-local-failure-detector
+# becomes com.github.aux.philip-soerensen.connect-local-failure-detector).
 
 name: failure-detector
 title: Failure Detector
-summary: Watches printer cameras during prints and detects failed prints (spaghetti) with an on-device AI model (obico or printguard, your choice), Obico-style. Alerts on the event stream and can pause the printer. A printer whose camera only streams RTSP, such as the Buddy3D camera, can use an RTSP address as its picture source; the frames are taken with ffmpeg installed on the server.
+summary: Watches printer cameras during prints and detects failed prints (spaghetti) with an on-device AI model (obico or printguard, your choice), Obico-style. Alerts on the event stream and can pause the printer. A printer whose camera only streams RTSP, such as the Buddy3D camera, can take its frames from the RTSP stream an administrator assigns to it; ffmpeg installed on the server decodes them.
 kind: sink
-version: 0.4.2
+version: 0.4.4
 license: AGPL-3.0-or-later
 # The plugin wire major the process half speaks.
 contract_major: 1
@@ -29,7 +29,11 @@ permissions:
   - operate
 
 # The endpoints this instance may publish on. `alert` publishes event type
-# <namespace>/failure.alert on the host's event stream.
+# <namespace>/failure.alert on the host's event stream. The host delivers a
+# module's events to every viewer of the module, whatever printers they may
+# see, so an alert names no printer, camera, score or time: it only says that
+# a printer this module watches alerts. Which one is read from the Spaghetti
+# tab and the routes, which check the caller.
 events:
   alert: failure.alert
 
@@ -43,20 +47,48 @@ needs:
 # Outbound connections the module makes.
 #
 # The model download goes to the host of `model_url`, whose default is the
-# Obico model on www.obico.io. The PrintGuard model (use_printguard) is the
-# fixed raw.githubusercontent.com address below, and its prototypes the host of
-# `prototypes_url`. Every download is checked against a pinned sha256.
+# Obico model on www.obico.io; www.obico.io serves it from its GitHub release,
+# so the download follows redirects to the GitHub hosts below and nowhere
+# else. The PrintGuard model (use_printguard) is the fixed
+# raw.githubusercontent.com address, and its prototypes the host of
+# `prototypes_url`. Only https:// on port 443 is fetched, at most 1 GiB, and
+# every file must match a pinned sha256 (the built-in ones, or
+# model_sha256 / prototypes_sha256 for a third-party URL); without one nothing
+# is downloaded.
 #
-# Cameras: a printer whose picture source is an RTSP address is pulled by the
-# server's ffmpeg, from the host a person who may operate that printer typed on
-# its Spaghetti tab, only while frames are wanted (while it prints, by
-# default). The frames stay in the module. `camera_hosts` lists the hosts the
-# operator allows; empty allows the typed host.
+# Cameras: a printer whose picture source is RTSP gets its frames from the
+# one stream the administrator assigned to it in `camera_streams`
+# (<printer-id>=<host>/<path> entries), on a host listed in `camera_hosts`,
+# and only while frames are wanted (while it prints, by default). Nobody else
+# picks a host or a path: a person who may operate the printer only turns
+# the source on and types the camera's user name and password. For each
+# frame this process speaks RTSP itself, over TCP only, logs in with Digest
+# only, and connects only to that host on port 554: a redirect to another
+# host or port, or a stream description that names another one, cannot
+# connect, and loopback, link-local, NAT64 and cloud-metadata addresses are
+# refused at connect time (after DNS). ffmpeg only decodes one keyframe it
+# reads from a pipe; it opens no connection and no address or credential is
+# on its command line. The frames stay in the module.
 egress:
   - option: model_url
     from: process
     ports: [443]
     why: Download the Obico ONNX detection model once, on first use (the default model).
+    sends: Nothing leaves the server; the model bytes arrive over HTTPS.
+  - host: github.com
+    from: process
+    ports: [443]
+    why: www.obico.io redirects the Obico model download to its GitHub release.
+    sends: Nothing leaves the server; the model bytes arrive over HTTPS.
+  - host: release-assets.githubusercontent.com
+    from: process
+    ports: [443]
+    why: GitHub serves the Obico release file from its release-asset storage.
+    sends: Nothing leaves the server; the model bytes arrive over HTTPS.
+  - host: objects.githubusercontent.com
+    from: process
+    ports: [443]
+    why: GitHub's older release-asset storage, which a release download may redirect to.
     sends: Nothing leaves the server; the model bytes arrive over HTTPS.
   - host: raw.githubusercontent.com
     from: process
@@ -70,9 +102,9 @@ egress:
     sends: Nothing leaves the server; the prototypes arrive over HTTPS.
   - option: camera_hosts
     from: process
-    ports: [554, 322]
-    why: Take one frame per interval, while a printer prints, from the RTSP stream set as that printer's picture source, with the server's ffmpeg.
-    sends: An RTSP session, with the user name and password typed for that camera, to the camera's host.
+    ports: [554]
+    why: Take one frame per interval, while a printer prints, from the RTSP stream camera_streams assigns to that printer, on a host listed here; one connection, no redirect followed.
+    sends: An RTSP session, with a Digest login made from the user name and password typed for that printer's camera, to the camera's host.
 
 # The settings, with defaults. The host sends the result on plugin.configure
 # before any other call; the operator overrides keys in the instance's
@@ -81,27 +113,27 @@ options:
   - key: enabled
     type: bool
     default: "true"
-    summary: Master switch for detection. When false, camera frames are ignored. The Spaghetti tab on a printer's page flips this at run time.
+    summary: Server-wide master switch for detection. When false, camera frames are ignored for every printer. Each printer can also switch detection off for itself on its Spaghetti tab; the tab changes no server-wide setting.
   - key: use_printguard
     type: bool
     default: "false"
-    summary: "Switch for the light model: ON runs printguard (~5 MB ShuffleNetV2 + prototypes, GPL-2.0 project, fast on CPU, 224x224); OFF runs obico (default; AGPL-3.0, ~200 MB detector, 416x416). The dropdown on the Spaghetti tab overrides this until the switch is changed again. (Older releases had a free-text model option here; a leftover model: key in the config block still applies when this switch is OFF.)"
+    summary: "Switch for the light model: ON runs printguard (~5 MB ShuffleNetV2 + prototypes, GPL-2.0 project, fast on CPU, 224x224); OFF runs obico (default; AGPL-3.0, ~200 MB detector, 416x416). It applies to every printer; the Spaghetti tab shows it but cannot change it. (Older releases had a free-text model option here; a leftover model: key in the config block still applies when this switch is OFF.)"
   - key: model_url
     type: url
     default: "https://www.obico.io/static_pub/ml-models/model-weights-5a6b1be1fa.onnx"
-    summary: "The ONNX model URL. The default is the Obico reference detector; with use_printguard on, the PrintGuard encoder at https://raw.githubusercontent.com/oliverbravery/PrintGuard/3310b30c87dd3d4b8bd0695cb05c0064c47b68d7/models/encoder_float32.onnx is used instead. Another URL is a third-party model: set model_sha256 with it."
+    summary: "The ONNX model URL. The default is the Obico reference detector; with use_printguard on, the PrintGuard encoder at https://raw.githubusercontent.com/oliverbravery/PrintGuard/3310b30c87dd3d4b8bd0695cb05c0064c47b68d7/models/encoder_float32.onnx is used instead. Another URL is a third-party model: set model_sha256 with it. Only https:// is accepted."
   - key: model_sha256
     type: string
     default: ""
-    summary: Hex sha256 the downloaded model file must match. Refuses to load otherwise. Empty uses the selected built-in model's sha256. Set together with model_url for a third-party model.
+    summary: Hex sha256 the downloaded model file must match. Refuses to load otherwise. Empty uses the selected built-in model's sha256; a third-party model_url needs it set, or nothing is downloaded.
   - key: prototypes_url
     type: url
     default: "https://raw.githubusercontent.com/oliverbravery/PrintGuard/3310b30c87dd3d4b8bd0695cb05c0064c47b68d7/models/prototypes.json"
-    summary: The PrintGuard prototypes.json URL (only used when use_printguard is on). Another URL needs prototypes_sha256.
+    summary: The PrintGuard prototypes.json URL (only used when use_printguard is on). Another URL needs prototypes_sha256. Only https:// is accepted.
   - key: prototypes_sha256
     type: string
     default: ""
-    summary: Hex sha256 the downloaded prototypes.json must match. Empty uses the built-in sha256.
+    summary: Hex sha256 the downloaded prototypes.json must match. Refuses to load otherwise. Empty uses the built-in sha256; a third-party prototypes_url needs it set, or nothing is downloaded.
   - key: threshold
     type: number
     default: "0.08"
@@ -113,11 +145,11 @@ options:
   - key: alert_threshold
     type: number
     default: "0.2"
-    summary: Smoothed (EWMA) failure probability at or above which an alert event is published.
+    summary: Smoothed (EWMA) failure probability at or above which an alert event is published. The server-wide default; each printer can set its own on its Spaghetti tab.
   - key: pause_threshold
     type: number
     default: "0.4"
-    summary: Smoothed failure probability at or above which the print is paused (needs pause_on_failure and the operate grant). Run-time settable from the Spaghetti tab.
+    summary: Smoothed failure probability at or above which the print is paused (needs pause_on_failure and the operate grant). The server-wide default; each printer can set its own on its Spaghetti tab.
   - key: smoothing
     type: number
     default: "0.4"
@@ -125,7 +157,7 @@ options:
   - key: pause_on_failure
     type: bool
     default: "false"
-    summary: Send core.command.pause_print to the printer when the pause threshold is crossed.
+    summary: Send core.command.pause_print to the printer when the pause threshold is crossed. The server-wide default; each printer can set its own on its Spaghetti tab.
   - key: detect_only_printing
     type: bool
     default: "true"
@@ -133,15 +165,19 @@ options:
   - key: min_interval_seconds
     type: int
     default: "30"
-    summary: DEFAULT fewest seconds between two detections of a camera. Pure-Go inference of one frame takes tens of seconds, so 30 keeps the server idle. Each printer can supersede this default with its own interval on the Spaghetti tab (per-printer setting wins when set).
+    summary: Server-wide fewest seconds between two detections of a printer (5 to 86400). Pure-Go inference of one frame takes tens of seconds, so 30 keeps the server idle. Each printer can set a longer interval of its own on its Spaghetti tab, never a shorter one.
   - key: max_frame_bytes
     type: int
     default: "8388608"
-    summary: Largest camera frame, in bytes, the module will read and decode (the host caps pushes at 8 MiB). Also the cap for HTTP camera snapshot fetches.
+    summary: Largest camera frame, in bytes, the module will read and decode (the host caps pushes at 8 MiB). A frame must also declare at most 4096 pixels a side and 4096 by 2160 in all.
   - key: camera_hosts
     type: string
     default: ""
-    summary: Optional comma-separated allowlist of the RTSP camera hosts this module may pull frames from. Empty allows the host typed as a printer's RTSP picture source by a person who may operate that printer. Declared as egress above.
+    summary: "The hosts RTSP cameras may be on, comma-separated host names or IP addresses: the egress declared above. A stream in camera_streams must be on one of them; empty (the default) allows none."
+  - key: camera_streams
+    type: string
+    default: ""
+    summary: "Assigns each printer its RTSP stream: comma-separated <printer-id>=<host>/<path> entries, such as <printer-id>=192.168.1.100/live for a Buddy3D camera, on port 554 (or <host>:554), with no user name or password (the printer's operator types those on its Spaghetti tab). The host must be in camera_hosts. A printer's frames come only from the stream assigned to it, so its operator cannot use another printer's camera; a printer with none (the default) has no RTSP source."
 
 # The browser half: a tab titled "Spaghetti" on every printer's page, next to
 # Files, Camera, Printer and History. The built bundle lives under ui/ in the

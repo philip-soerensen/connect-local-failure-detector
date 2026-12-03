@@ -249,7 +249,7 @@ func execMaxPool(n onnxNode, x *tensor) ([]*tensor, error) {
 	ceilMode := n.attrs["ceil_mode"].i == 1
 
 	pool := func(in int64) int64 {
-		v := (in + pads[0] + pads[2] - kH) / sh + 1
+		v := (in+pads[0]+pads[2]-kH)/sh + 1
 		if ceilMode {
 			v = int64(math.Ceil(float64(in+pads[0]+pads[2]-kH)/float64(sh))) + 1
 			if v > 0 && (v-1)*sh >= in+pads[0]+pads[2] {

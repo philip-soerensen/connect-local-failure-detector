@@ -55,7 +55,9 @@
   async function load() {
     try {
       const [s, st, h, cams, ps] = await Promise.all([
-        fetch(`${mount}/settings`).then((r) => r.json()),
+        // The settings that apply to this printer: its own detection, pause
+        // and thresholds over the server-wide ones.
+        fetch(`${mount}/settings?printer=${encodeURIComponent(deviceId)}`).then((r) => r.json()),
         fetch(`${mount}/status?printer=${encodeURIComponent(deviceId)}`).then((r) => r.json()),
         fetch(`${mount}/history?printer=${encodeURIComponent(deviceId)}`).then((r) => r.json()),
         // The cameras registered on this instance for the printer, via the
@@ -100,7 +102,12 @@
 
   // The grant command, constructed for THIS server and THIS printer. The
   // token is a placeholder: API tokens are shown only once at creation.
-  const grantCmd = `curl -k -X POST "${window.location.origin}/api/v1/grants/device/${deviceId}" \\\n  -H "Authorization: Bearer <pcl_YOUR_TOKEN>" \\\n  -H 'Content-Type: application/json' \\\n  -d '{"relation":"operator","subject":"sink:failure-detector"}'`;
+  // The subject is this module's own principal as the host names it
+  // (host.self, sink:<instance>); a core without it is on the default
+  // instance name. TLS is verified: a server with a self-signed certificate
+  // needs --cacert <its certificate>, never -k.
+  const self = ((heldHost() as any).self as string | undefined) ?? 'sink:failure-detector';
+  const grantCmd = `curl -X POST "${window.location.origin}/api/v1/grants/device/${deviceId}" \\\n  -H "Authorization: Bearer <pcl_YOUR_TOKEN>" \\\n  -H 'Content-Type: application/json' \\\n  -d '{"relation":"operator","subject":"${self}"}'`;
 </script>
 
 <div class="spaghetti">
@@ -120,13 +127,9 @@
   {/if}
 
   <div class="row">
-    <label title="Global option, also settable on the extension's settings page. Last writer wins.">
-      Model (global)
-      <select bind:value={modelSel} onchange={() => patch({ model: modelSel })}>
-        <option value="obico">obico (default, ~200 MB detector)</option>
-        <option value="printguard">printguard (~5 MB, fast on CPU)</option>
-      </select>
-    </label>
+    <span title="The model applies to every printer: it is the extension's use_printguard option, set on the extension's settings page by whoever may configure the extension.">
+      Model (all printers): <strong>{modelSel}</strong>
+    </span>
     <label>
       <input
         type="checkbox"
@@ -216,7 +219,7 @@
   {#if printer?.legacy_feeder_camera}
     <p class="err">
       The built-in feeder of 0.3.x is retired, and camera “{printer.legacy_feeder_camera}” gets no frames from it any
-      more. If it only streams RTSP, choose RTSP address below.
+      more. If it only streams RTSP, choose RTSP stream below.
     </p>
   {/if}
   <RtspSource {deviceId} when={settings?.detect_only_printing === false ? 'while detection is on' : 'while it prints'} />
@@ -232,7 +235,7 @@
       {#each history as e, i (i)}
         <figure class={verdict(e) === 'FAIL' ? 'fail' : ''}>
           {#if e.frame}
-            <img src={`${mount}/${e.frame}`} alt={e.taken} loading="lazy" />
+            <img src={`${mount}/frames/${encodeURIComponent(e.frame.split('/').pop() ?? '')}`} alt={e.taken} loading="lazy" />
           {/if}
           <figcaption>
             <span class="badge">{verdict(e)}</span>

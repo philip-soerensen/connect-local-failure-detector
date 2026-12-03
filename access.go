@@ -56,3 +56,21 @@ func (c *callerAccess) maySeeOr403(w http.ResponseWriter, r *http.Request, print
 	http.Error(w, `{"error":"the caller may not see this printer"}`, http.StatusForbidden)
 	return false
 }
+
+// rtspCamera is the camera a history entry names for a frame of the
+// printer's RTSP source.
+const rtspCamera = "rtsp"
+
+// maySeeFrame reports whether the caller may see a frame taken of printer by
+// camera: observe on the printer, and on the camera too, since a Connect
+// camera is a device of its own, whose grants an administrator may withdraw
+// apart from the printer's. A frame of the printer's RTSP source comes from
+// the stream the administrator assigned to that printer (camera_streams),
+// so observing the printer covers it. A frame that names no camera is shown
+// to nobody.
+func (c *callerAccess) maySeeFrame(ctx context.Context, printer, camera string) bool {
+	if camera == "" || !c.maySee(ctx, printer) {
+		return false
+	}
+	return camera == rtspCamera || c.maySee(ctx, camera)
+}

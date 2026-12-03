@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,14 +64,67 @@ const (
 	feedersFile   = "feeders.json"
 	printerFile   = "printer-overrides.json"
 	framesDir     = "frames"
-	maxHistoryLen = 10
-	maxFrames     = 10
+	maxHistoryLen = 10 // per printer
+	maxFrames     = 10 // per printer
+	// maxFramePhoto bounds one stored frame photo.
+	maxFramePhoto = 2 << 20
+	// minPrinterInterval is the shortest per-printer check interval, so one
+	// printer cannot take the detector from the others.
+	minPrinterInterval = 5
+	// maxHistoryTotal bounds the history file whatever the number of printers.
+	maxHistoryTotal = 200
 )
 
 // printerOverride is the per-printer run-time settings the Spaghetti tab sets.
 // Each field supersedes the global option of the same name when set.
 type printerOverride struct {
 	IntervalSeconds *int `json:"interval_seconds,omitempty"`
+	// The settings that decide what happens to one printer. Each is set
+	// from that printer's Spaghetti tab by a caller who may operate that
+	// printer, and touches no other printer.
+	Enabled        *bool    `json:"enabled,omitempty"`
+	PauseOnFailure *bool    `json:"pause_on_failure,omitempty"`
+	AlertThreshold *float64 `json:"alert_threshold,omitempty"`
+	PauseThreshold *float64 `json:"pause_threshold,omitempty"`
+}
+
+// apply overlays one printer's settings on the server-wide ones. The
+// server-wide enabled is a master switch: a printer can turn detection off
+// for itself, never on while it is off for all.
+func (o printerOverride) apply(cfg config) config {
+	if o.Enabled != nil {
+		cfg.Enabled = cfg.Enabled && *o.Enabled
+	}
+	if o.PauseOnFailure != nil {
+		cfg.PauseOnFailure = *o.PauseOnFailure
+	}
+	if o.AlertThreshold != nil {
+		cfg.AlertThreshold = *o.AlertThreshold
+	}
+	if o.PauseThreshold != nil {
+		cfg.PauseThreshold = *o.PauseThreshold
+	}
+	return cfg
+}
+
+// validate refuses a per-printer value the module cannot work with.
+func (o printerOverride) validate() error {
+	if o.IntervalSeconds != nil && *o.IntervalSeconds != 0 && (*o.IntervalSeconds < minPrinterInterval || *o.IntervalSeconds > 3600) {
+		return fmt.Errorf("interval_seconds must be 0 (the default) or %d to 3600", minPrinterInterval)
+	}
+	if o.AlertThreshold != nil && (*o.AlertThreshold <= 0 || *o.AlertThreshold > 1) {
+		return fmt.Errorf("alert_threshold must be in (0, 1]")
+	}
+	if o.PauseThreshold != nil && (*o.PauseThreshold <= 0 || *o.PauseThreshold > 1) {
+		return fmt.Errorf("pause_threshold must be in (0, 1]")
+	}
+	return nil
+}
+
+// empty reports whether the override sets nothing.
+func (o printerOverride) empty() bool {
+	return o.IntervalSeconds == nil && o.Enabled == nil && o.PauseOnFailure == nil &&
+		o.AlertThreshold == nil && o.PauseThreshold == nil
 }
 
 // feederConf is the per-printer camera source the built-in feeder uses:
@@ -128,7 +180,6 @@ type store struct {
 	dir string
 
 	mu       sync.Mutex
-	patch    overridePatch
 	feeders  map[string]feederConf      // printer id -> camera source
 	printers map[string]printerOverride // printer id -> per-printer settings
 	history  []historyEntry
@@ -146,9 +197,6 @@ func newStore(dataDir string) *store {
 func (s *store) load() {
 	if s.dir == "" {
 		return
-	}
-	if raw, err := os.ReadFile(filepath.Join(s.dir, "runtime.json")); err == nil {
-		_ = json.Unmarshal(raw, &s.patch)
 	}
 	if raw, err := os.ReadFile(filepath.Join(s.dir, historyFile)); err == nil {
 		for _, line := range strings.Split(string(raw), "\n") {
@@ -170,6 +218,21 @@ func (s *store) load() {
 	}
 	if raw, err := os.ReadFile(filepath.Join(s.dir, feedersFile)); err == nil {
 		_ = json.Unmarshal(raw, &s.feeders)
+		// The feeder of 0.3.x is retired; only its camera names are still
+		// read (for the tab's notice). Its addresses and tokens are dropped
+		// from the disk, not kept forever.
+		scrubbed := false
+		for p, c := range s.feeders {
+			if c.RTSPURL != "" || c.SnapshotURL != "" || c.User != "" || c.Token != "" {
+				s.feeders[p] = feederConf{Camera: c.Camera}
+				scrubbed = true
+			}
+		}
+		if scrubbed {
+			if raw, err := json.Marshal(s.feeders); err == nil {
+				_ = writeFileAtomic(filepath.Join(s.dir, feedersFile), raw)
+			}
+		}
 	}
 	if s.feeders == nil {
 		s.feeders = map[string]feederConf{}
@@ -228,7 +291,6 @@ func (s *store) feeder(printer string) (feederConf, bool) {
 	return c, ok
 }
 
-// setFeeder stores the camera source for one printer and persists it.
 // printerOverrideOf returns the per-printer settings for one printer.
 func (s *store) printerOverrideOf(printer string) (printerOverride, bool) {
 	if s == nil {
@@ -245,134 +307,52 @@ func (s *store) setPrinterOverride(printer string, o printerOverride) error {
 	if s == nil || s.dir == "" {
 		return fmt.Errorf("failure-detector: no data directory granted")
 	}
+	if err := o.validate(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	cur := s.printers[printer]
 	if o.IntervalSeconds != nil {
 		cur.IntervalSeconds = o.IntervalSeconds
 	}
-	if cur == (printerOverride{}) {
+	if o.Enabled != nil {
+		cur.Enabled = o.Enabled
+	}
+	if o.PauseOnFailure != nil {
+		cur.PauseOnFailure = o.PauseOnFailure
+	}
+	if o.AlertThreshold != nil {
+		cur.AlertThreshold = o.AlertThreshold
+	}
+	if o.PauseThreshold != nil {
+		cur.PauseThreshold = o.PauseThreshold
+	}
+	if cur.empty() {
 		delete(s.printers, printer)
 	} else {
 		s.printers[printer] = cur
 	}
 	raw, err := json.Marshal(s.printers)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	// Written under the lock and atomically: two writes never land out of
+	// order, and a crash never leaves a torn file that would drop every
+	// printer back to the server-wide pause settings.
+	err = writeFileAtomic(filepath.Join(s.dir, printerFile), raw)
 	s.mu.Unlock()
-	if err != nil {
+	return err
+}
+
+// writeFileAtomic replaces path with data through a temporary file and a
+// rename, so a reader never sees half a file.
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.dir, printerFile), raw, 0o600)
-}
-
-func (s *store) setFeeder(printer string, c feederConf) error {
-	if s == nil || s.dir == "" {
-		return fmt.Errorf("failure-detector: no data directory granted")
-	}
-	s.mu.Lock()
-	if c.Camera == "" && c.RTSPURL == "" && c.SnapshotURL == "" {
-		delete(s.feeders, printer)
-	} else {
-		s.feeders[printer] = c
-	}
-	raw, err := json.Marshal(s.feeders)
-	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(s.dir, feedersFile), raw, 0o600)
-}
-
-func (s *store) savePatch() error {
-	if s.dir == "" {
-		return nil
-	}
-	raw, err := json.Marshal(s.patch)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(s.dir, "runtime.json"), raw, 0o600)
-}
-
-// setPatch merges a patch from the UI and persists it. It returns the merged
-// patch.
-func (s *store) setPatch(p overridePatch) (overridePatch, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if p.Enabled != nil {
-		s.patch.Enabled = p.Enabled
-	}
-	if p.PauseOnFailure != nil {
-		s.patch.PauseOnFailure = p.PauseOnFailure
-	}
-	if p.MinIntervalSeconds != nil {
-		if *p.MinIntervalSeconds < 0 {
-			return s.patch, fmt.Errorf("min_interval_seconds must be >= 0")
-		}
-		s.patch.MinIntervalSeconds = p.MinIntervalSeconds
-	}
-	if p.AlertThreshold != nil {
-		if *p.AlertThreshold <= 0 || *p.AlertThreshold > 1 {
-			return s.patch, fmt.Errorf("alert_threshold must be in (0, 1]")
-		}
-		s.patch.AlertThreshold = p.AlertThreshold
-	}
-	if p.PauseThreshold != nil {
-		if *p.PauseThreshold <= 0 || *p.PauseThreshold > 1 {
-			return s.patch, fmt.Errorf("pause_threshold must be in (0, 1]")
-		}
-		s.patch.PauseThreshold = p.PauseThreshold
-	}
-	if p.Model != nil {
-		switch *p.Model {
-		case "printguard", "obico":
-			s.patch.Model = p.Model
-		default:
-			return s.patch, fmt.Errorf("model must be printguard or obico")
-		}
-	}
-	if p.TileSizePx != nil {
-		if *p.TileSizePx < 0 || *p.TileSizePx > 8192 {
-			return s.patch, fmt.Errorf("tile_size_px must be in [0, 8192]")
-		}
-		s.patch.TileSizePx = p.TileSizePx
-	}
-	if p.TileOverlap != nil {
-		if *p.TileOverlap < 0 || *p.TileOverlap >= 0.95 {
-			return s.patch, fmt.Errorf("tile_overlap must be in [0, 0.95)")
-		}
-		s.patch.TileOverlap = p.TileOverlap
-	}
-	if err := s.savePatch(); err != nil {
-		return s.patch, err
-	}
-	return s.patch, nil
-}
-
-func (s *store) getPatch() overridePatch {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.patch
-}
-
-// baseModelFile records the model the host delivered in its config block, so a
-// change made on the global settings page can be told apart from a restart.
-const baseModelFile = "basemodel.txt"
-
-// noteBaseModel records the host-delivered model. If it differs from the last
-// recorded one, the operator changed the global option, so the run-time
-// override from the Spaghetti tab is cleared and the global value wins —
-// model is one option, settable from either page, last writer wins.
-func (s *store) noteBaseModel(model string) {
-	if s.dir == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prev, _ := os.ReadFile(filepath.Join(s.dir, baseModelFile))
-	if len(prev) > 0 && string(prev) != model {
-		s.patch.Model = nil
-		_ = s.savePatch()
-	}
-	_ = os.WriteFile(filepath.Join(s.dir, baseModelFile), []byte(model), 0o600)
+	return os.Rename(tmp, path)
 }
 
 // record appends one scored frame to the history and saves its JPEG. The
@@ -384,6 +364,11 @@ func (s *store) record(e historyEntry, jpeg []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// A frame photo is kept only up to maxFramePhoto: the history is for
+	// looking back, and the photos of every printer share the disk.
+	if len(jpeg) > maxFramePhoto {
+		jpeg = nil
+	}
 	if len(jpeg) > 0 {
 		s.seq++
 		name := fmt.Sprintf("%06d_%d_%s.jpg", s.seq, e.Taken.UnixNano(), sanitize(e.Printer))
@@ -391,13 +376,11 @@ func (s *store) record(e historyEntry, jpeg []byte) {
 		if os.WriteFile(filepath.Join(s.dir, framesDir, name), jpeg, 0o600) == nil {
 			e.Frame = framesDir + "/" + name
 		}
-		s.pruneFramesLocked()
 	}
 
 	s.history = append(s.history, e)
-	if len(s.history) > maxHistoryLen {
-		s.history = s.history[len(s.history)-maxHistoryLen:]
-	}
+	s.trimHistoryLocked()
+	s.pruneFramesLocked()
 	// Rewrite the JSONL whole; the file is small and this keeps it parseable.
 	var b strings.Builder
 	for _, h := range s.history {
@@ -408,7 +391,7 @@ func (s *store) record(e historyEntry, jpeg []byte) {
 		b.Write(raw)
 		b.WriteByte('\n')
 	}
-	_ = os.WriteFile(filepath.Join(s.dir, historyFile), []byte(b.String()), 0o600)
+	_ = writeFileAtomic(filepath.Join(s.dir, historyFile), []byte(b.String()))
 }
 
 // frameSeq extracts the sequence number from a frame name
@@ -436,30 +419,46 @@ func frameNano(name string) int64 {
 	return 0
 }
 
-// pruneFramesLocked deletes the oldest frame files past the cap, oldest by
-// the timestamp embedded in the name.
+// trimHistoryLocked keeps the last maxHistoryLen entries of each printer, so
+// one busy printer never pushes another's history out, and at most
+// maxHistoryTotal in all. s.mu is held.
+func (s *store) trimHistoryLocked() {
+	seen := map[string]int{}
+	keep := make([]bool, len(s.history))
+	kept := 0
+	for i := len(s.history) - 1; i >= 0 && kept < maxHistoryTotal; i-- {
+		p := s.history[i].Printer
+		if seen[p] < maxHistoryLen {
+			seen[p]++
+			keep[i] = true
+			kept++
+		}
+	}
+	out := s.history[:0]
+	for i, h := range s.history {
+		if keep[i] {
+			out = append(out, h)
+		}
+	}
+	s.history = out
+}
+
+// pruneFramesLocked deletes the frame files no kept history entry names, and
+// keeps at most maxFrames per printer among those. s.mu is held.
 func (s *store) pruneFramesLocked() {
+	named := map[string]bool{}
+	for _, h := range s.history {
+		if h.Frame != "" {
+			named[filepath.Base(h.Frame)] = true
+		}
+	}
 	dir := filepath.Join(s.dir, framesDir)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	var names []string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jpg") {
-			names = append(names, e.Name())
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".jpg") && !named[e.Name()] {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
 		}
-	}
-	sort.Slice(names, func(i, j int) bool {
-		ni, nj := frameNano(names[i]), frameNano(names[j])
-		if ni != nj {
-			return ni < nj
-		}
-		return names[i] < names[j]
-	})
-	for len(names) > maxFrames {
-		_ = os.Remove(filepath.Join(dir, names[0]))
-		names = names[1:]
 	}
 }
 
@@ -505,14 +504,14 @@ func sanitize(s string) string {
 // frameOwner answers the printer whose history entry holds the saved frame
 // name, so the frame route can ask whether its caller may see that printer.
 // A frame no entry holds any more answers false.
-func (s *store) frameOwner(name string) (string, bool) {
+func (s *store) frameOwner(name string) (printer, camera string, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	want := framesDir + "/" + name
 	for _, e := range s.history {
 		if e.Frame == want {
-			return e.Printer, true
+			return e.Printer, e.Camera, true
 		}
 	}
-	return "", false
+	return "", "", false
 }

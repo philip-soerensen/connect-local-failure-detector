@@ -24,7 +24,7 @@ import (
 
 const (
 	name    = "failure-detector"
-	release = extension.Version("0.4.2")
+	release = extension.Version("0.4.4")
 )
 
 //go:embed openapi.json
@@ -67,10 +67,10 @@ func run() error {
 
 	serves[wirerpc.MethodInfo] = func(context.Context, wirerpc.Call) (any, error) {
 		return routesapi.Describe(wirerpc.Info{
-			Name:    name,
-			Version: release,
+			Name:     name,
+			Version:  release,
 			Contract: wirerpc.Contract,
-			Serves:  []wirerpc.Method{routesapi.MethodServe, wirerpc.MethodConfigure},
+			Serves:   []wirerpc.Method{routesapi.MethodServe, wirerpc.MethodConfigure},
 		}, openAPI)
 	}
 	serves[wirerpc.MethodShutdown] = func(context.Context, wirerpc.Call) (any, error) {

@@ -1,5 +1,90 @@
 # Changelog
 
+## 0.4.4
+
+(0.4.3 was a local test build and was never released.)
+
+- **Detection and pausing are set per printer.** `enabled`, `pause_on_failure`,
+  `alert_threshold` and `pause_threshold` set on a printer's Spaghetti tab are
+  that printer's own and change no other printer; a request must name the
+  printer and needs operate on it. No run-time request changes what every
+  printer gets: the server-wide values (including the model, the default
+  check interval and tiling) are the extension's options, set on its settings
+  page, and the server-wide `enabled` remains a master switch a printer cannot
+  override. The tab shows the values that apply to its printer and the model
+  read-only. Server-wide values earlier versions stored from a printer's tab
+  are no longer applied. Per-printer settings and the history are written
+  atomically, and the server-wide thresholds and interval are range-checked.
+- **The administrator assigns each printer its RTSP stream.** The new
+  `camera_streams` setting holds `<printer-id>=<host>/<path>` entries, and
+  `camera_hosts` lists the hosts those streams may be on (the declared
+  egress). A printer's frames come only from the stream assigned to it, read
+  again before every frame; on the Spaghetti tab a person who may operate the
+  printer only turns the RTSP source on and types the camera's user name and
+  password. Nobody picks a host or a path on a tab, so the operator of one
+  printer cannot use another printer's camera. A source saved by 0.4.2 keeps
+  its user name and password; its stream is now the assigned one.
+- **RTSP cameras: the extension reads the stream itself, and ffmpeg has no
+  network access.** For each frame the extension opens one TCP connection,
+  to the camera's host on port 554, and speaks RTSP itself, logging in with
+  Digest only (Basic would send the password readable); a redirect (to this
+  host or any other) or a stream description naming another host never
+  leads to a second connection. It takes the first complete H.264 or H.265
+  keyframe, checks the coded picture size its parameter sets declare (at
+  most 4096 pixels a side and 4096 by 2160 in all, before any cropping),
+  and hands only those bytes to ffmpeg on its stdin, which decodes them with
+  one thread. ffmpeg may open nothing but its pipes, and no address or
+  credential is on any command line. What a camera sends never reaches a log
+  line, and a fault while reading it fails that frame only. Only `rtsp://`
+  is accepted, on port 554 or with no port; a host ffmpeg and the check could
+  read differently (such as `host:8080:554`) is refused, and so are
+  loopback, link-local, NAT64, 6to4, Teredo and cloud-metadata addresses,
+  also when a name resolves to one at connect time. At most two grabs run at
+  once, each bounded to 20 seconds, and a printer's interval is at least 5
+  seconds.
+- **No credential is shown.** The user name and password are shown only as
+  `xxxxx`, and the assigned stream with everything but its host hidden.
+  Errors and log lines carry fixed sentences only, never the address or what
+  a camera or ffmpeg said.
+- **Logins are not retried.** A camera that refuses the user name or
+  password is not asked again until other credentials are saved, and then,
+  while the extension runs, not before five minutes have passed, whatever is
+  saved or removed in between; saving the same credentials again changes
+  nothing.
+- **A camera's frames are shown only to who may see the camera.** The
+  history and its frame photos need observe on the printer and on the
+  Connect camera that took the frame (a camera is a device of its own); a
+  frame of the printer's RTSP stream needs the printer alone. The history no
+  longer shows where Connect stored a snapshot, and frame photos are served
+  with `X-Content-Type-Options: nosniff`.
+- **Every route but `/healthz` refuses a request that names no caller**,
+  before anything is asked or read.
+- **No printer can crowd out another**: each printer keeps its own last 10
+  scored frames (photos up to 2 MiB, 200 entries in all), so a busy printer
+  never pushes another's history out; a printer's own check interval may be
+  longer than the server-wide default, never shorter; and one frame per
+  printer is scored at a time. `/status` no longer waits for a model
+  download.
+- **Model downloads** are fetched over https:// on port 443 only, without any
+  proxy from the environment, follow redirects only to the GitHub hosts the
+  Obico model is served from (now declared under egress), are capped at
+  1 GiB, and are never started without a pinned sha256: a third-party
+  `model_url` or `prototypes_url` needs `model_sha256` or
+  `prototypes_sha256`. A failed download is tried again after 10 minutes, not
+  for every frame, and changing the model settings loads the new model
+  without a restart. Cached files are always verified, and model files are
+  kept only in the extension's own data directory.
+- **Frames are bounded**: a frame declaring more than 4096 pixels a side or
+  4096 by 2160 in all is not decoded, and at most two snapshots are read at
+  once, after the cheap checks.
+- The `failure.alert` event names no printer, camera, score or time, since
+  the host delivers it to every viewer of the extension: it says that a
+  printer alerts, and the Spaghetti tab says which.
+- The retired 0.3.x feeder's addresses and tokens are removed from the data
+  directory. The grant command shown on the tab and the Operator permission
+  page names the extension's own principal and no longer turns TLS
+  verification off. Frame photos load from a literal `/frames/` address.
+
 ## 0.4.2
 
 RTSP cameras are reworked: the extension now takes their frames itself and
