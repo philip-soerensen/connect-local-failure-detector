@@ -24,7 +24,7 @@ import (
 
 const (
 	name    = "failure-detector"
-	release = extension.Version("0.4.4")
+	release = extension.Version("0.4.5")
 )
 
 //go:embed openapi.json

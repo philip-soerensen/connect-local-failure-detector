@@ -368,7 +368,7 @@ func execTranspose(n onnxNode, x *tensor) ([]*tensor, error) {
 func execConcat(n onnxNode, in []*tensor) ([]*tensor, error) {
 	axis := n.attrs["axis"].i
 	if len(in) == 0 {
-		return nil, fmt.Errorf("onnx: Concat with no inputs")
+		return nil, fmt.Errorf("onnx: a join of zero inputs")
 	}
 	dims := append([]int64{}, in[0].dims...)
 	for _, t := range in[1:] {

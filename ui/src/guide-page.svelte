@@ -94,8 +94,8 @@
 
   <h2>Credits</h2>
   <ul>
-    <li>Detection model “obico”: <a href="https://github.com/TheSpaghettiDetective/TheSpaghettiDetective">TheSpaghettiDetective / Obico</a> (AGPL-3.0)</li>
-    <li>Detection model “printguard”: <a href="https://github.com/oliverbravery/PrintGuard">oliverbravery/PrintGuard</a> (GPL-2.0)</li>
+    <li>Detection model “obico”: TheSpaghettiDetective / Obico, by TheSpaghettiDetective (AGPL-3.0)</li>
+    <li>Detection model “printguard”: PrintGuard, by oliverbravery (GPL-2.0)</li>
   </ul>
 
 </div>

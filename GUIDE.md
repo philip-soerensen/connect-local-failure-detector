@@ -109,7 +109,7 @@ written to the machine-owned overlay `config.d/resources.json`):
 
 ```sh
 sudo /var/lib/prusa-connect/bin/prusa-connect \
-  module add github.com/philip-soerensen/connect-local-failure-detector@0.4.4 \
+  module add github.com/philip-soerensen/connect-local-failure-detector@0.4.5 \
   -config /etc/prusa-connect/config.yaml \
   -from /opt/failure-detector-release \
   -settings /etc/prusa-connect/failure-detector-settings.json \
@@ -259,7 +259,7 @@ printer alerts.
 ```sh
 # rebuild the release, bump `version` in module.yaml, re-copy, then:
 sudo /var/lib/prusa-connect/bin/prusa-connect \
-  module add github.com/philip-soerensen/connect-local-failure-detector@0.4.4 \
+  module add github.com/philip-soerensen/connect-local-failure-detector@0.4.5 \
   -config /etc/prusa-connect/config.yaml -from /opt/failure-detector-release -approve
 sudo /var/lib/prusa-connect/bin/prusa-connect \
   module remove failure-detector -config /etc/prusa-connect/config.yaml

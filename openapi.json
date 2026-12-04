@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "failure-detector",
-    "version": "0.4.4",
+    "version": "0.4.5",
     "description": "Routes failure-detector serves, relative to its mount /api/v1/modules/<namespace>/. Every read route asks access.check whether the caller may observe the printer (and, for a frame, the camera) it answers about; a listing holds only what the caller may see. Every route but /healthz refuses a request that names no caller (403) before anything is asked or read."
   },
   "paths": {
