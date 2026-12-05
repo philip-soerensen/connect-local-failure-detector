@@ -73,8 +73,8 @@ func TestHistoryAndFramesArePerPrinter(t *testing.T) {
 		t.Fatalf("busy keeps %d entries, want %d", got, maxHistoryLen)
 	}
 	entries, _ := os.ReadDir(filepath.Join(dir, framesDir))
-	if len(entries) != 3+maxFrames {
-		t.Fatalf("%d frame files, want %d", len(entries), 3+maxFrames)
+	if len(entries) != 3+maxHistoryLen {
+		t.Fatalf("%d frame files, want %d", len(entries), 3+maxHistoryLen)
 	}
 	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
 		t.Fatal("an orphaned frame file was kept")
@@ -194,7 +194,7 @@ func TestRecordPrunesFrameFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != maxFrames {
-		t.Fatalf("frame files on disk = %d, want %d (old ones must be deleted)", len(entries), maxFrames)
+	if len(entries) != maxHistoryLen {
+		t.Fatalf("frame files on disk = %d, want %d (old ones must be deleted)", len(entries), maxHistoryLen)
 	}
 }

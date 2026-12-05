@@ -11,6 +11,7 @@ import (
 	"net/http"
 	neturl "net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -97,6 +98,18 @@ func newGet(ctx context.Context, url string) (io.ReadCloser, error) {
 	return resp.Body, nil
 }
 
+// sha256Hex is a sha256 as configure keeps it: 64 lowercase hex digits.
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// normDigest is a configured sha256 as the module compares it: trimmed,
+// lower case, without a "sha256:" prefix. One that is still not 64 hex
+// digits is kept as it is and refused when the file is fetched, so the
+// model error shows on the tab and the module still starts.
+func normDigest(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	return strings.TrimPrefix(v, "sha256:")
+}
+
 // verifySHA256 checks a file against a hex digest. An empty want refuses the
 // file: the digest is the only thing that fixes which bytes arrive.
 func verifySHA256(path, want string) error {
@@ -113,19 +126,8 @@ func verifySHA256(path, want string) error {
 		return err
 	}
 	got := hex.EncodeToString(h.Sum(nil))
-	if got != want {
+	if !strings.EqualFold(got, want) {
 		return fmt.Errorf("failure-detector: %s: sha256 %s does not match the configured %s", path, got, want)
 	}
 	return nil
-}
-
-// splitHosts reads a comma-separated host list, dropping empty entries.
-func splitHosts(list string) []string {
-	var out []string
-	for _, h := range strings.Split(list, ",") {
-		if h = strings.TrimSpace(h); h != "" {
-			out = append(out, h)
-		}
-	}
-	return out
 }

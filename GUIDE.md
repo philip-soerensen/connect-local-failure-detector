@@ -1,14 +1,16 @@
 # GUIDE — install and use failure-detector on a Linux server running Prusa Connect Local as a systemd service
 
-> **Cameras since 0.4.0.** A printer with an RTSP-only camera (Buddy3D) can
-> take its frames from the RTSP stream an administrator assigns to it in
-> `camera_streams` (see "RTSP cameras" below); the module takes the frames
-> itself while the printer prints, and needs no grant for that. The built-in feeder (`/feeders`, `feeders.json`), the
-> `camera_snapshot_hosts` option and the HTTP-snapshot fetcher are gone, and
-> so is the external frame pusher. The sections below that mention them are
-> kept as history. Where a command below talks to a server with a self-signed
-> certificate, pass that certificate with `--cacert`; do not turn TLS
-> verification off.
+> **Cameras since 0.5.0.** Frames come only from the camera pictures Connect
+> records. A Buddy3D camera is paired and fed by Prusa's **Buddy3D camera**
+> extension, so the RTSP picture source of 0.4.x, its `camera_hosts` and
+> `camera_streams` settings and the need for ffmpeg are gone (an update drops
+> the two settings; a settings file passed with `-settings` must not name
+> them any more). The built-in
+> feeder (`/feeders`, `feeders.json`), the `camera_snapshot_hosts` option and
+> the HTTP-snapshot fetcher are gone too, and so is the external frame pusher.
+> The sections below that mention them are kept as history. Where a command
+> below talks to a server with a self-signed certificate, pass that
+> certificate with `--cacert`; do not turn TLS verification off.
 
 Assumed layout (the one `docs/src/content/docs/install-from-a-release.md` in
 `prusa-connect/` sets up):
@@ -129,74 +131,34 @@ sudo journalctl -u prusa-connect -f        # watch the module download the model
 The module's routes are mounted at
 `/api/v1/modules/com.github.aux.philip-soerensen.connect-local-failure-detector/`.
 
-## 3. Attach the Buddy3D camera to the printer
+## 3. Attach the camera to the printer
 
-The Buddy3D camera is a first-class camera resource bound to a printer with
-the `printer` config key (the printer's grants are copied onto the camera).
-Add it once you have a bearer token (`$TOKEN`) and the printer's device id
-(`GET /api/v1/devices`). The API is on `https://<server>:8080` (TLS, self-signed
-→ `curl --cacert <server-certificate>`):
+Frames come from the pictures Connect records of a printer's cameras.
+
+- **Buddy3D camera:** install Prusa's **Buddy3D camera** extension (it ships
+  with the server image since 0.1.0-beta.3), add the camera on the printer's
+  Cameras tab as the type *Buddy3D camera*, and pair it as that extension's
+  How to tab explains. Once connected, it sends a picture every 30 s unless
+  you change it.
+- **Any other camera** with a `snapshot_url`, or one that pushes its
+  pictures to `PUT /api/v1/cameras/{camera}/snapshot`, works the same way.
+
+Then make sure Connect records the camera's pictures: its settings must carry
+`snapshot_every` (and `snapshot_storage`), which publishes
+`com.prusa.connect.camera.snapshot.captured` — exactly what failure-detector
+consumes. The Timelapse extension's tab sets both; by API, quote the version
+from `GET /api/v1/camera-settings` in `If-Match` and send the full config with
+the camera's own type (a partial body would drop keys):
 
 ```sh
 curl --cacert <server-certificate> -X PUT "https://<server>:8080/api/v1/cameras/buddy-cam" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "If-None-Match: *" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "type": "generic",
-    "config": {
-      "printer": "<printer-device-id>",
-      "stream_url": "rtsp://<buddy3d-ip>/live",
-      "snapshot_every": "30s",
-      "snapshot_storage": "local"
-    }
-  }'
+  -H "Authorization: Bearer $TOKEN" -H 'If-Match: "5"' -H "Content-Type: application/json" \
+  -d '{"type": "<the camera type>", "config": {"printer": "<printer-device-id>",
+       "snapshot_every": "30s", "snapshot_storage": "local"}}'
 ```
 
-Important, learned on a real server: **`stream_url` alone produces no stills.**
-On a `generic` camera, `stream_url` (rtsp://) feeds only the live view, and the
-`rtsp` camera type answers `Snapshot()` with "no frame" — neither publishes
-`com.prusa.connect.camera.snapshot.captured`. Stills come only from
-`snapshot_url` (an HTTP image URL the server polls) or from frames pushed to
-`PUT /api/v1/cameras/{camera}/snapshot` (JPEG, <= 8 MiB). The periodic
-`snapshot_every` recorder then stores the latest still into
-`snapshot_storage` every interval and publishes the snapshot event — that
-event is exactly what failure-detector consumes.
-
-The Buddy3D camera exposes RTSP only (port 554; no HTTP port), so there is no
-`snapshot_url` to poll. Give the printer an RTSP picture source instead; the
-module takes the frames itself.
-
-### RTSP cameras
-
-An administrator assigns each printer its stream on the extension's settings
-(Settings, Extensions):
-
-```yaml
-camera_hosts: 192.168.1.100
-camera_streams: <printer-id>=192.168.1.100/live
-```
-
-Several entries are comma-separated. A stream is `<host>/<path>` (or
-`<host>:554/<path>`, or a full `rtsp://` address) with no user name or
-password; its host must be in `camera_hosts`, which is the egress the
-manifest declares. On the printer's Spaghetti tab, a person who may operate
-the printer then chooses **RTSP stream** and types the camera's user name and
-password (both empty for a camera without a login, such as the Buddy3D camera
-with its local stream switched on in the Prusa app). Nobody picks a host or a
-path on a tab.
-
-While the printer prints, the module reads the stream itself (RTSP over TCP
-to that host on port 554, Digest login only, following no redirect), has
-ffmpeg decode one keyframe per check interval from a pipe, and scores it like
-a snapshot. The user names and passwords are kept in `rtsp-sources.json` in
-the module's data directory and are shown only as `xxxxx`. A camera that
-refuses the login is not asked again until other credentials are saved, and
-then, while the extension runs, not within five minutes of the refusal.
-
-To change the camera later, quote the version from `GET /api/v1/camera-settings`
-in `If-Match` (e.g. `-H 'If-Match: "5"'`) and send the full config — a partial
-body would drop keys like `snapshot_every`.
+For a Buddy3D camera, match `snapshot_every` to the camera's picture interval:
+a shorter one stores the same picture again, which the module skips.
 
 ## 4. (Optional) let it pause the printer
 

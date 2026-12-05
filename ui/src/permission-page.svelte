@@ -137,9 +137,6 @@
   .err {
     color: #e0342f;
   }
-  a {
-    color: inherit;
-  }
   button {
     font: inherit;
   }

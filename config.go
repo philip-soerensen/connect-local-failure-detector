@@ -8,12 +8,10 @@ import (
 // config block written over them, delivered on plugin.configure.
 type config struct {
 	Enabled bool `json:"enabled"`
-	// Model is no longer a declared option (the use_printguard switch picks
-	// the model on the settings page), but the field must stay: ReadSettings
-	// decodes the stored config block with DisallowUnknownFields, so a
-	// config block written by an older release that still has model: would
-	// be refused and the module would not start. When set, it applies while
-	// the switch is OFF.
+	// Model is the model configure picked from the use_printguard switch,
+	// "printguard" or "obico". It is not a declared option: the host drops
+	// an undeclared key from the settings on an update and refuses one at
+	// start, so the module never receives it.
 	Model              string  `json:"model"`          // "printguard" or "obico" (default)
 	UsePrintguard      bool    `json:"use_printguard"` // settings-page switch; ON = printguard
 	ModelURL           string  `json:"model_url"`
@@ -37,12 +35,6 @@ type config struct {
 	TileSizePx int `json:"tile_size_px"`
 	// TileOverlap is the minimum overlap fraction between adjacent tiles.
 	TileOverlap float64 `json:"tile_overlap"`
-	// CameraHosts lists the hosts, comma-separated, an RTSP stream may be
-	// on: the egress module.yaml declares. Empty allows none.
-	CameraHosts string `json:"camera_hosts"`
-	// CameraStreams assigns each printer its RTSP stream: comma-separated
-	// <printer-id>=<host>[:554]/<path> entries (feed.go).
-	CameraStreams string `json:"camera_streams"`
 }
 
 // builtinModels are the reference models the module can download when
@@ -118,8 +110,6 @@ func defaultConfig() config {
 		MaxFrameBytes:      8 << 20,
 		TileSizePx:         0,
 		TileOverlap:        0.2,
-		CameraHosts:        "",
-		CameraStreams:      "",
 	}
 }
 

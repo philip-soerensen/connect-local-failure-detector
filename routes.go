@@ -73,7 +73,14 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		}
 		a.mu.Lock()
 		printers := map[string]any{}
+		// The cameras each printer's statistics are made of: a camera is a
+		// device of its own, so the statistics are shown only to a caller
+		// who may observe every one of them.
+		cameras := map[string][]string{}
 		for id, s := range a.states {
+			for cam := range s.cameras {
+				cameras[id] = append(cameras[id], cam)
+			}
 			var lastFrame string
 			if !s.lastFrame.IsZero() {
 				lastFrame = s.lastFrame.UTC().Format(time.RFC3339)
@@ -100,13 +107,23 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		for id := range printers {
 			if (one != "" && id != one) || !caller.maySee(r.Context(), id) {
 				delete(printers, id)
+				continue
+			}
+			for _, cam := range cameras[id] {
+				if !caller.maySee(r.Context(), cam) {
+					// The printer is the caller's, a camera of its frames
+					// is not: say whether it prints, nothing of the frames.
+					printers[id] = map[string]any{"printing": printers[id].(map[string]any)["printing"], "frames_hidden": true}
+					break
+				}
 			}
 		}
 		// A printer the retired 0.3.x feeder fed: the tab says how to move it
-		// to this module's camera type.
+		// to a Connect camera. The camera is a device of its own, so its name
+		// is shown only to a caller who may observe it.
 		if a.getStore() != nil {
 			for id, legacy := range a.getStore().allFeeders() {
-				if m, ok := printers[id].(map[string]any); ok && legacy.Camera != "" {
+				if m, ok := printers[id].(map[string]any); ok && legacy.Camera != "" && caller.maySee(r.Context(), legacy.Camera) {
 					m["legacy_feeder_camera"] = legacy.Camera
 				}
 			}
@@ -299,9 +316,6 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "printer": body.Printer, "interval_seconds": ov.IntervalSeconds, "overrides": ov})
 	})
 
-	// The printers' RTSP picture sources (feed.go).
-	a.rtsp.rtspRoutes(mux, func() *accessapi.Client { return a.access })
-
 	// GET /history?printer=<id> lists scored frames, newest first, that the
 	// caller may see: of the printers it may observe, and taken by cameras
 	// it may observe (maySeeFrame). Naming a printer the caller may not
@@ -337,7 +351,7 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		if !ok {
 			// Ask the access check all the same, so a frame that does not
 			// exist answers no faster than one the caller may not see.
-			owner, camera = "-", rtspCamera
+			owner, camera = "-", "-"
 		}
 		if !a.callerAccessFor(r).maySeeFrame(r.Context(), owner, camera) || !ok {
 			http.Error(w, "no such frame", http.StatusNotFound)
@@ -363,8 +377,6 @@ func (a *app) routes(conn *wirerpc.Conn) http.Handler {
 		cfg := a.settings.load()
 		// No credential an operator may have put in an address is shown.
 		cfg.ModelURL, cfg.PrototypesURL = safeURL(cfg.ModelURL), safeURL(cfg.PrototypesURL)
-		// The network's camera addresses are the operator's.
-		cfg.CameraHosts, cfg.CameraStreams = "", ""
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"config":   cfg,

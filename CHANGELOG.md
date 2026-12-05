@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.5.0
+
+**No ffmpeg, no RTSP.** (0.4.4 and 0.4.5 were never published; their
+changes are part of this release.)
+
+- **The RTSP picture source is gone, and with it ffmpeg.** A Buddy3D camera
+  now sends its pictures to Connect itself through Prusa's **Buddy3D camera**
+  extension, and they reach this extension like any other camera's. The
+  module connects to no camera and runs no other program. The
+  `camera_hosts` and `camera_streams` settings, the RTSP section of the
+  Spaghetti tab and the RTSP egress are removed; an update drops the two
+  settings. The camera logins the RTSP source kept (`rtsp-sources.json`, and
+  a `.tmp` copy if one was left) are deleted from the data folder. The guide page and the tab say how to give a
+  printer a camera whose pictures Connect records.
+- **A camera named `rtsp` is a camera like any other.** A history frame is
+  shown only to a caller who may observe its printer and its camera, whatever
+  the camera is called; frames the RTSP source of 0.4.x took stay hidden
+  until they leave the history.
+- **A printer's scores are shown only to who may see its cameras.**
+  `GET /status` shows a print's frame statistics only to a caller who may
+  observe every camera they were made from, and the camera a retired 0.3.x
+  feeder used only to a caller who may observe it.
+- **Pausing is reported as it happened.** "Paused by module" shows only when
+  the printer took the pause, and one pause is sent per print: a refused
+  pause is not sent again. When a person resumes a print the module paused
+  (the printer read paused and then printing again, or printing two minutes
+  after the pause), detection starts afresh and can pause it again if the
+  failure persists, also when detection runs outside prints.
+- A snapshot of a camera bound to no printer is ignored; it was taken for a
+  printer named like the camera.
+- `model_sha256` and `prototypes_sha256` are read in any case and with or
+  without a `sha256:` prefix. A digest that is not 64 hexadecimal digits is
+  shown as the model's error and nothing is downloaded, instead of the whole
+  model again at every retry.
+- A frame's photo is kept only up to 1000 KiB, which one module answer can
+  carry; a larger frame is still scored.
+- The README's settings table, the routes and the OpenAPI document (with the
+  private 403 and 404 answers) match the code.
+
 ## 0.4.5
 
 0.4.4 was not published; 0.4.5 is 0.4.4 with these changes:

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { heldHost } from './host';
-  import RtspSource from './rtsp-source.svelte';
 
   // The Spaghetti tab on a printer's page. A device-tab is handed the device
   // id and nothing else.
@@ -45,7 +44,7 @@
 
   let settings = $state<Settings | null>(null);
   let model = $state('…');
-  let modelSel = $state('printguard');
+  let modelSel = $state('obico');
   let printer = $state<any>(null);
   let history = $state<HistoryEntry[]>([]);
   let error = $state('');
@@ -67,7 +66,7 @@
       ]);
       settings = s;
       model = st.model ?? 'unknown';
-      modelSel = s.model ?? 'printguard';
+      modelSel = s.model ?? 'obico';
       printer = st.printers?.[deviceId] ?? null;
       history = h.items ?? [];
       printerSettings = ps;
@@ -178,7 +177,7 @@
         min="0"
         max="1"
         step="0.05"
-        value={settings?.alert_threshold ?? 0.5}
+        value={settings?.alert_threshold ?? 0.2}
         onchange={(e) => {
           const v = parseFloat((e.currentTarget as HTMLInputElement).value);
           if (Number.isFinite(v)) patch({ alert_threshold: v });
@@ -204,7 +203,9 @@
 
   <p class="muted">
     Model loaded: {model}
-    {#if printer}
+    {#if printer?.frames_hidden}
+      · this print's frames are from a camera you may not see, so its scores are not shown
+    {:else if printer}
       · frames scored: {printer.frames} · detections: {printer.detections} · max confidence:
       {typeof printer.max_confidence === 'number' ? printer.max_confidence.toFixed(3) : '–'} ·
       smoothed: {typeof printer.smoothed === 'number' ? printer.smoothed.toFixed(3) : '–'}
@@ -219,10 +220,14 @@
   {#if printer?.legacy_feeder_camera}
     <p class="err">
       The built-in feeder of 0.3.x is retired, and camera “{printer.legacy_feeder_camera}” gets no frames from it any
-      more. If it only streams RTSP, choose RTSP stream below.
+      more: give the camera a snapshot cadence in Connect, as below.
     </p>
   {/if}
-  <RtspSource {deviceId} when={settings?.detect_only_printing === false ? 'while detection is on' : 'while it prints'} />
+  <p class="muted small">
+    Frames come from the pictures Connect records of this printer's cameras: a camera's settings must carry
+    <em>snapshot every</em> (the Timelapse extension's tab sets it, or the camera's own settings). A Buddy3D camera
+    sends its pictures through Prusa's Buddy3D camera extension, which pairs it.
+  </p>
   {#if cameras.length > 0}
     <p class="muted small">Cameras of this printer in Connect: {cameras.join(', ')}.</p>
   {/if}
@@ -330,9 +335,6 @@
   pre.cmd code {
     background: none;
     padding: 0;
-  }
-  .ok {
-    color: #2a2;
   }
   .small {
     font-size: 0.75rem;

@@ -65,9 +65,10 @@ const (
 	printerFile   = "printer-overrides.json"
 	framesDir     = "frames"
 	maxHistoryLen = 10 // per printer
-	maxFrames     = 10 // per printer
-	// maxFramePhoto bounds one stored frame photo.
-	maxFramePhoto = 2 << 20
+	// maxFramePhoto bounds one stored frame photo: one module answer carries
+	// at most 1 MiB, so a larger photo could never be shown. A frame over it
+	// is still scored; only its photo is not kept.
+	maxFramePhoto = 1000 << 10
 	// minPrinterInterval is the shortest per-printer check interval, so one
 	// printer cannot take the detector from the others.
 	minPrinterInterval = 5
@@ -127,36 +128,15 @@ func (o printerOverride) empty() bool {
 		o.AlertThreshold == nil && o.PauseThreshold == nil
 }
 
-// feederConf is the per-printer camera source the built-in feeder uses:
-// push JPEG frames grabbed from rtsp_url (via system ffmpeg) or fetched from
-// snapshot_url (HTTP) to the named camera. Per printer, because the camera is
-// the printer's, not the module's.
+// feederConf is what the retired feeder of 0.3.x kept per printer. Only the
+// camera name is still read (load drops the rest), so the tab can say which
+// camera the feeder used to fill.
 type feederConf struct {
 	Camera      string `json:"camera"`
 	RTSPURL     string `json:"rtsp_url,omitempty"`
 	SnapshotURL string `json:"snapshot_url,omitempty"`
 	User        string `json:"user,omitempty"`
 	Token       string `json:"token,omitempty"`
-}
-
-// publicFeeder is what GET /feeders may answer with: the camera source
-// without the secret. The token is never sent back, only whether one is set.
-type publicFeeder struct {
-	Camera      string `json:"camera"`
-	RTSPURL     string `json:"rtsp_url,omitempty"`
-	SnapshotURL string `json:"snapshot_url,omitempty"`
-	User        string `json:"user,omitempty"`
-	TokenSet    bool   `json:"token_set,omitempty"`
-}
-
-func (c feederConf) public() publicFeeder {
-	return publicFeeder{
-		Camera:      c.Camera,
-		RTSPURL:     c.RTSPURL,
-		SnapshotURL: c.SnapshotURL,
-		User:        c.User,
-		TokenSet:    c.Token != "",
-	}
 }
 
 var frameNameOK = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
@@ -280,17 +260,6 @@ func (s *store) allFeeders() map[string]feederConf {
 	return out
 }
 
-// feeder returns the camera source configured for one printer.
-func (s *store) feeder(printer string) (feederConf, bool) {
-	if s == nil {
-		return feederConf{}, false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c, ok := s.feeders[printer]
-	return c, ok
-}
-
 // printerOverrideOf returns the per-printer settings for one printer.
 func (s *store) printerOverrideOf(printer string) (printerOverride, bool) {
 	if s == nil {
@@ -406,19 +375,6 @@ func frameSeq(frame string) int64 {
 	return 0
 }
 
-// frameNano extracts the unix-nano timestamp from a frame name, or 0. Frame
-// names are "<seq>_<nano>_<printer>.jpg"; the seq restarts after a module
-// restart, so time order must come from the nano field, not the name.
-func frameNano(name string) int64 {
-	parts := strings.SplitN(name, "_", 3)
-	if len(parts) == 3 {
-		if n, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
-			return n
-		}
-	}
-	return 0
-}
-
 // trimHistoryLocked keeps the last maxHistoryLen entries of each printer, so
 // one busy printer never pushes another's history out, and at most
 // maxHistoryTotal in all. s.mu is held.
@@ -443,8 +399,8 @@ func (s *store) trimHistoryLocked() {
 	s.history = out
 }
 
-// pruneFramesLocked deletes the frame files no kept history entry names, and
-// keeps at most maxFrames per printer among those. s.mu is held.
+// pruneFramesLocked deletes the frame files no kept history entry names (the
+// history keeps maxHistoryLen entries per printer). s.mu is held.
 func (s *store) pruneFramesLocked() {
 	named := map[string]bool{}
 	for _, h := range s.history {

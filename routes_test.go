@@ -42,8 +42,6 @@ func TestReadRoutesRefuseWithoutAccess(t *testing.T) {
 		{"/status?printer=p1", http.StatusForbidden, ""},
 		{"/status", http.StatusOK, "p1"},
 		{"/printer-settings?printer=p1", http.StatusForbidden, ""},
-		{"/rtsp-sources", http.StatusOK, "p1"},
-		{"/rtsp-sources/p1", http.StatusNotFound, ""},
 	}
 	for _, c := range cases {
 		rec := getAs(t, h, c.path, "user:ada")
@@ -67,12 +65,12 @@ func TestRoutesRefuseAnEmptyPrincipal(t *testing.T) {
 	a.access = accessapi.NewClient(g)
 	h := a.routes(nil)
 	for _, target := range []string{"/history", "/status", "/settings", "/settings?printer=p1", "/printer-settings?printer=p1",
-		"/config", "/rtsp-sources", "/rtsp-sources/p1", "/frames/x.jpg"} {
+		"/config", "/frames/x.jpg"} {
 		if rec := getAs(t, h, target, ""); rec.Code != http.StatusForbidden {
 			t.Errorf("GET %s with no principal = %d, want 403", target, rec.Code)
 		}
 	}
-	for _, target := range []string{"/settings", "/printer-settings", "/rtsp-sources/p1"} {
+	for _, target := range []string{"/settings", "/printer-settings"} {
 		if rec := postAs(t, h, target, "", `{"printer":"p1"}`); rec.Code != http.StatusForbidden {
 			t.Errorf("POST %s with no principal = %d, want 403", target, rec.Code)
 		}
@@ -229,11 +227,12 @@ func TestReadRoutesShowOnlyObservedPrinters(t *testing.T) {
 	a.settings.held.Store(defaultConfig())
 	a.store = newStore(t.TempDir())
 	a.store.record(historyEntry{Taken: time.Now(), Printer: "p2", Camera: "c2"}, []byte{0xFF, 0xD8, 2})
-	// p1's frames: one of a camera ada may observe, one of its RTSP source,
-	// and one of a camera whose grant ada lost (cameras are devices of
-	// their own).
+	// p1's frames: one of a camera ada may observe, one a 0.4.x RTSP source
+	// took (camera "rtsp", now a camera name like any other, which ada may
+	// not observe), and one of a camera whose grant ada lost (cameras are
+	// devices of their own).
 	a.store.record(historyEntry{Taken: time.Now(), Printer: "p1", Camera: "c3", SnapshotPath: "/snapshots/c3.jpg"}, []byte{0xFF, 0xD8, 3})
-	a.store.record(historyEntry{Taken: time.Now(), Printer: "p1", Camera: rtspCamera}, []byte{0xFF, 0xD8, 4})
+	a.store.record(historyEntry{Taken: time.Now(), Printer: "p1", Camera: "rtsp"}, []byte{0xFF, 0xD8, 4})
 	a.store.record(historyEntry{Taken: time.Now(), Printer: "p1", Camera: "c1", SnapshotPath: "/snapshots/c1.jpg"}, []byte{0xFF, 0xD8, 1})
 	a.mu.Lock()
 	a.states["p1"], a.states["p2"] = &printerState{frames: 1}, &printerState{frames: 1}
@@ -241,7 +240,7 @@ func TestReadRoutesShowOnlyObservedPrinters(t *testing.T) {
 	a.access = accessapi.NewClient(&grantAccess{grants: map[string]bool{"user:ada observe p1": true, "user:ada observe c1": true}})
 	h := a.routes(nil)
 
-	for _, target := range []string{"/history", "/status", "/rtsp-sources"} {
+	for _, target := range []string{"/history", "/status"} {
 		rec := getAs(t, h, target, "user:ada")
 		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "p2") {
 			t.Errorf("GET %s leaks p2: %d %s", target, rec.Code, rec.Body.String())
@@ -251,8 +250,8 @@ func TestReadRoutesShowOnlyObservedPrinters(t *testing.T) {
 	var hist struct {
 		Items []map[string]any `json:"items"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &hist); err != nil || len(hist.Items) != 2 {
-		t.Fatalf("GET /history = %s (%v), want p1's c1 and RTSP frames", rec.Body.String(), err)
+	if err := json.Unmarshal(rec.Body.Bytes(), &hist); err != nil || len(hist.Items) != 1 {
+		t.Fatalf("GET /history = %s (%v), want p1's c1 frame alone", rec.Body.String(), err)
 	}
 	if strings.Contains(rec.Body.String(), "c3") || strings.Contains(rec.Body.String(), "/snapshots/") {
 		t.Errorf("GET /history shows a camera the caller may not see, or a snapshot path: %s", rec.Body.String())
@@ -269,7 +268,7 @@ func TestReadRoutesShowOnlyObservedPrinters(t *testing.T) {
 	for _, e := range a.store.listHistory("p1") {
 		rec := getAs(t, h, "/frames/"+path.Base(e.Frame), "user:ada")
 		want := http.StatusOK
-		if e.Camera == "c3" {
+		if e.Camera == "c3" || e.Camera == "rtsp" {
 			want = http.StatusNotFound
 		}
 		if rec.Code != want {

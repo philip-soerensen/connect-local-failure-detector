@@ -18,29 +18,19 @@ in `lib/prediction.py`), publishes `<namespace>/failure.alert` events, and can
 pause the print (`core.command.pause_print`, needs the `operate` grant on the
 printer).
 
-## Cameras that only stream RTSP
+## Cameras
 
-Connect makes no pictures out of an RTSP stream (a camera's `stream_url` only
-feeds the live view), so a printer whose camera only streams RTSP, such as the
-Buddy3D camera, gets no `camera.snapshot.captured` events. An administrator
-assigns such a printer its stream in the `camera_streams` setting
-(`<printer-id>=<host>/<path>` entries, the host listed in `camera_hosts`), and
-the printer's operator turns its **RTSP picture source** on in the Spaghetti
-tab, typing only the camera's user name and password. While the printer
-prints, the module reads the stream itself (RTSP over TCP to that host on
-port 554, Digest login, no redirects; `feed.go`), has ffmpeg decode one
-keyframe per check interval from a pipe, and scores it like a snapshot. The
-frames stay in the module, so taking them needs no permission (`operate` is
-only for pausing). The logins live in `rtsp-sources.json` in the module's
-data directory and are shown only as `xxxxx`; routes
-`GET/POST/DELETE /rtsp-sources[/{printer}]` check observe/operate of the
-caller on the printer. A printer with an RTSP source ignores Connect's
-snapshots.
+Frames come only from the camera pictures the Connect server records (a
+camera whose settings carry `snapshot_every`): an HTTP `snapshot_url`, frames
+pushed to `PUT /api/v1/cameras/{camera}/snapshot`, or a **Buddy3D camera**,
+which Prusa's Buddy3D camera extension pairs and feeds. The module connects
+to no camera and runs no other program, so the server needs nothing besides
+the extension.
 
 ## What it does, per camera snapshot
 
-1. `camera.snapshot.captured` arrives (the camera's own cadence, ~10 s for an
-   RTSP camera). If `detect_only_printing` is on, frames are only scored while
+1. `camera.snapshot.captured` arrives (the camera's own cadence; a Buddy3D
+   camera sends a picture every 30 s by default). If `detect_only_printing` is on, frames are only scored while
    a job is running on the printer (`device.job.started` / `device.job.settled`).
 2. The JPEG is read from storage (capped at `max_frame_bytes`), decoded and
    resized to the model input (416x416).
@@ -56,37 +46,33 @@ snapshots.
 5. The frame's max confidence feeds a per-printer EWMA
    (`smoothed = smoothing*new + (1-smoothing)*smoothed`). At
    `alert_threshold` an `alert` event is emitted; at `pause_threshold` the
-   print is paused if `pause_on_failure` is on.
-
-## HTTP routes (mounted at `/api/v1/modules/<namespace>/`)
-
-- `GET /status` — per-printer state: frames scored, detections, max confidence,
-  smoothed probability, alerting/paused flags.
-- `GET /config` — the effective settings.
-- `GET /healthz` — liveness.
+   print is paused if `pause_on_failure` is on, once per print. When a person
+   resumes a print the module paused, the smoothing starts afresh.
 
 ## Configuration (module options, set in the instance's `config:` block)
 
 | key | default | meaning |
 |---|---|---|
-| `model_url` | `""` | Where `model.onnx` is downloaded from at first start (into the module's data dir). Required. |
-| `model_sha256` | `""` | Hex sha256 the downloaded model must match; refuses to load otherwise. |
+| `enabled` | `true` | Server-wide switch; each printer can also switch detection off on its Spaghetti tab. |
+| `use_printguard` | `false` | ON runs the light printguard model, OFF the obico detector. |
+| `model_url` | the Obico model on www.obico.io | Where the model is downloaded from (https only). A third-party URL needs `model_sha256`. |
+| `model_sha256` | `""` | Hex sha256 the model must match; empty uses the built-in model's. |
+| `prototypes_url` | the PrintGuard prototypes | Used with `use_printguard`; a third-party URL needs `prototypes_sha256`. |
+| `prototypes_sha256` | `""` | Hex sha256 the prototypes must match. |
 | `threshold` | `0.08` | Min box confidence for a detection (Obico's `THRESH`). |
 | `nms` | `0.45` | NMS IoU threshold. |
-| `alert_threshold` | `0.5` | Smoothed probability at/above which `failure.alert` is published. |
-| `pause_threshold` | `0.8` | Smoothed probability at/above which the print is paused. |
+| `alert_threshold` | `0.2` | Smoothed probability at/above which `failure.alert` is published (per printer on the tab). |
+| `pause_threshold` | `0.4` | Smoothed probability at/above which the print is paused (per printer on the tab). |
 | `smoothing` | `0.4` | EWMA weight of the newest frame (0..1). |
-| `pause_on_failure` | `false` | Send `core.command.pause_print` when the pause threshold is crossed. |
+| `pause_on_failure` | `false` | Send `core.command.pause_print` when the pause threshold is crossed (per printer on the tab). |
 | `detect_only_printing` | `true` | Score frames only while a job runs. |
-| `min_interval_seconds` | `2` | Min seconds between two detections of the same camera. |
+| `min_interval_seconds` | `30` | Fewest seconds between two detections of a printer (5 to 86400); a printer may set a longer one. |
 | `max_frame_bytes` | `8388608` | Largest frame read and decoded. |
 
 ### Models (picked with the `use_printguard` switch on the extension's settings page; default off = `obico`)
 
-The switch is the only model control shown in the UI. Older releases exposed a
-free-text `model` option; a leftover `model:` key in an instance's config block
-is still accepted (the module decodes settings with unknown-field refusal, so
-the field must remain) and applies while the switch is OFF.
+The switch is the only model control. Older releases had a free-text `model`
+option; an update drops it from the instance's settings.
 
 - **printguard** (switch ON): ShuffleNetV2 encoder `encoder_float32.onnx` (~5 MB,
   sha256 `853f8653…b3f22`) + `prototypes.json` (sha256 `06467c39…264a`) from
@@ -112,11 +98,10 @@ pipeline (detection + EWMA decision logic) and does not copy Obico code.
 
 The pure-Go conv is the hot path: one 416x416 inference takes on the order of
 10-20 s on a modest x86-64 core (measured ~16 s for the full graph in a test
-on this machine), so keep `min_interval_seconds` >= 2 and expect detection to
-lag the camera cadence. This is the price of a pure-Go, CGO-free binary; on an
-RK3588-class ARM board it will be slower. A GPU/NPU path is not possible in a
-published module (CGO constraint) — see `../NOTES.md` for the option of a
-locally sideloaded Python/onnxruntime module instead.
+on this machine), so the default `min_interval_seconds` is 30 and detection
+lags the camera cadence. This is the price of a pure-Go, CGO-free binary; on
+an RK3588-class ARM board it will be slower. A GPU/NPU path is not possible in
+a published module (CGO constraint).
 
 ## Verification
 
@@ -136,13 +121,19 @@ Current result: max abs diff vs onnxruntime = 2.0e-06 (boxes), 9.9e-08
 See **GUIDE.md** for a step-by-step guide on a Linux server running Connect
 Local as a systemd service.
 
-## Printer-page UI (0.2.0+)
+## Printer-page UI and routes
 
 The module ships a browser half (`ui/`, a Svelte bundle built with Vite against
 `@prusa/connect-ui`, all shared specifiers external). It contributes a
-**device-tab** titled **Spaghetti**, so each printer's page has a Spaghetti
-tab next to Files/Camera/Printer/History with: detection on/off, pause-on-failure
-on/off, check-interval in seconds (all applied at run time via `POST /settings`,
-persisted in the module's data dir), live status, and a pass/fail photo
-history (frames saved under the data dir, served via `GET /frames/{name}`,
-listed via `GET /history?printer=<id>`).
+**device-tab** titled **Spaghetti** with: detection on/off, pause-on-failure
+on/off and the alert and pause levels for that printer (`POST /settings`, with
+`printer` in the body), its check interval (`POST /printer-settings`), all persisted in
+the module's data dir, live status,
+and a pass/fail photo history. It also adds a **Guide** page and an
+**Operator permission** page.
+
+Routes, under `/api/v1/modules/<namespace>/` (see `openapi.json`): `GET
+/status`, `GET /config`, `GET /healthz`, `GET`/`POST /settings`, `GET`/`POST
+/printer-settings`, `GET /history`, `GET /frames/{name}`. Reads check that the
+caller may observe the printer (and, for a frame, its camera); writes check
+operate on the printer.

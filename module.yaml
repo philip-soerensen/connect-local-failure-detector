@@ -7,9 +7,9 @@
 
 name: failure-detector
 title: Failure Detector
-summary: Watches printer cameras during prints and detects failed prints (spaghetti) with an on-device AI model (obico or printguard, your choice), Obico-style. Alerts on the event stream and can pause the printer. A printer whose camera only streams RTSP, such as the Buddy3D camera, can take its frames from the RTSP stream an administrator assigns to it; ffmpeg installed on the server decodes them.
+summary: Watches printer cameras during prints and detects failed prints (spaghetti) with an on-device AI model (obico or printguard, your choice), Obico-style. Alerts on the event stream and can pause the printer. Frames come from the camera pictures Connect records, a Buddy3D camera's through the Buddy3D camera extension. Runs no other program.
 kind: sink
-version: 0.4.5
+version: 0.5.0
 license: AGPL-3.0-or-later
 # The plugin wire major the process half speaks.
 contract_major: 1
@@ -20,9 +20,9 @@ openapi: openapi.json
 # operator approves it at `module add -approve`, which grants the viewer role
 # for `observe` (and read_storage); `operate` on a printer additionally needs a
 # grant written for sink:failure-detector on that printer to pause prints.
-# `operate` is used for pausing and nothing else: taking and scoring frames,
-# from Connect's snapshots or from an RTSP source, needs no grant, so an
-# operator who never writes the grant still gets detection and alerts.
+# `operate` is used for pausing and nothing else: taking and scoring frames
+# from Connect's snapshots needs no grant, so an operator who never writes
+# the grant still gets detection and alerts.
 permissions:
   - observe
   - read_storage
@@ -56,19 +56,8 @@ needs:
 # model_sha256 / prototypes_sha256 for a third-party URL); without one nothing
 # is downloaded.
 #
-# Cameras: a printer whose picture source is RTSP gets its frames from the
-# one stream the administrator assigned to it in `camera_streams`
-# (<printer-id>=<host>/<path> entries), on a host listed in `camera_hosts`,
-# and only while frames are wanted (while it prints, by default). Nobody else
-# picks a host or a path: a person who may operate the printer only turns
-# the source on and types the camera's user name and password. For each
-# frame this process speaks RTSP itself, over TCP only, logs in with Digest
-# only, and connects only to that host on port 554: a redirect to another
-# host or port, or a stream description that names another one, cannot
-# connect, and loopback, link-local (where cloud metadata services usually
-# are) and NAT64 addresses are refused at connect time (after DNS). ffmpeg only decodes one keyframe it
-# reads from a pipe; it opens no connection and no address or credential is
-# on its command line. The frames stay in the module.
+# Cameras: frames are read from the snapshots the server stores, through
+# the host. The module connects to no camera.
 egress:
   - option: model_url
     from: process
@@ -100,12 +89,6 @@ egress:
     ports: [443]
     why: Download the PrintGuard class prototypes once, on first use, when use_printguard is on.
     sends: Nothing leaves the server; the prototypes arrive over HTTPS.
-  - option: camera_hosts
-    from: process
-    ports: [554]
-    why: Take one frame per interval, while a printer prints, from the RTSP stream camera_streams assigns to that printer, on a host listed here; one connection, no redirect followed.
-    sends: An RTSP session, with a Digest login made from the user name and password typed for that printer's camera, to the camera's host.
-
 # The settings, with defaults. The host sends the result on plugin.configure
 # before any other call; the operator overrides keys in the instance's
 # `config:` block.
@@ -117,7 +100,7 @@ options:
   - key: use_printguard
     type: bool
     default: "false"
-    summary: "Switch for the light model: ON runs printguard (~5 MB ShuffleNetV2 + prototypes, GPL-2.0 project, fast on CPU, 224x224); OFF runs obico (default; AGPL-3.0, ~200 MB detector, 416x416). It applies to every printer; the Spaghetti tab shows it but cannot change it. (Older releases had a free-text model option here; a leftover model: key in the config block still applies when this switch is OFF.)"
+    summary: "Switch for the light model: ON runs printguard (~5 MB ShuffleNetV2 + prototypes, GPL-2.0 project, fast on CPU, 224x224); OFF runs obico (default; AGPL-3.0, ~200 MB detector, 416x416). It applies to every printer; the Spaghetti tab shows it but cannot change it."
   - key: model_url
     type: url
     default: "https://www.obico.io/static_pub/ml-models/model-weights-5a6b1be1fa.onnx"
@@ -170,14 +153,6 @@ options:
     type: int
     default: "8388608"
     summary: Largest camera frame, in bytes, the module will read and decode (the host caps pushes at 8 MiB). A frame must also declare at most 4096 pixels a side and 4096 by 2160 in all.
-  - key: camera_hosts
-    type: string
-    default: ""
-    summary: "The hosts RTSP cameras may be on, comma-separated host names or IP addresses: the egress declared above. A stream in camera_streams must be on one of them; empty (the default) allows none."
-  - key: camera_streams
-    type: string
-    default: ""
-    summary: "Assigns each printer its RTSP stream: comma-separated <printer-id>=<host>/<path> entries, such as <printer-id>=192.168.1.100/live for a Buddy3D camera, on port 554 (or <host>:554), with no user name or password (the printer's operator types those on its Spaghetti tab). The host must be in camera_hosts. A printer's frames come only from the stream assigned to it, so its operator cannot use another printer's camera; a printer with none (the default) has no RTSP source."
 
 # The browser half: a tab titled "Spaghetti" on every printer's page, next to
 # Files, Camera, Printer and History. The built bundle lives under ui/ in the

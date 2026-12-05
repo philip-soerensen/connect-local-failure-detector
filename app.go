@@ -57,13 +57,6 @@ type app struct {
 
 	// storeMu guards the store pointer while plugin.configure sets it.
 	storeMu sync.Mutex
-	// rtsp pulls frames from printers whose picture source is an RTSP
-	// address (feed.go); they are scored like Connect's snapshots.
-	rtsp *rtspSources
-	// bus and devices are set by watch for the RTSP frames.
-	clientsMu sync.Mutex
-	bus       *busapi.Client
-	devices   *deviceapi.Client
 
 	// inflight bounds concurrent detections; a camera snapshot cadence is
 	// slow, so two slots are plenty.
@@ -71,37 +64,11 @@ type app struct {
 }
 
 func newApp() *app {
-	a := &app{
+	return &app{
 		states:   map[string]*printerState{},
 		scoring:  map[string]bool{},
 		inflight: make(chan struct{}, 2),
 	}
-	a.rtsp = newRTSPSources(rtspHooks{
-		want: func(ctx context.Context, printer string) bool {
-			cfg := a.cfgFor(printer)
-			if !cfg.Enabled {
-				return false
-			}
-			if !cfg.DetectOnlyPrinting {
-				return true
-			}
-			_, devices := a.clients()
-			return devices != nil && a.printingNow(ctx, devices, printer)
-		},
-		interval: func(printer string) time.Duration {
-			return time.Duration(a.intervalFor(printer, a.settings.load())) * time.Second
-		},
-		frame: func(ctx context.Context, printer string, jpeg []byte) {
-			bus, devices := a.clients()
-			if bus == nil || devices == nil {
-				return
-			}
-			a.scoreFrame(ctx, bus, devices, frameIn{Printer: printer, Camera: rtspCamera, Taken: time.Now(), Bytes: jpeg})
-		},
-		hosts:   func() []string { return splitHosts(a.settings.load().CameraHosts) },
-		streams: func() []string { return splitHosts(a.settings.load().CameraStreams) },
-	})
-	return a
 }
 
 // configure answers plugin.configure. The host sends the manifest's defaults
@@ -120,13 +87,13 @@ func (a *app) configure(ctx context.Context, held config, dataDir string) error 
 		cfg.ModelURL = held.ModelURL
 	}
 	if held.ModelSHA256 != "" {
-		cfg.ModelSHA256 = held.ModelSHA256
+		cfg.ModelSHA256 = normDigest(held.ModelSHA256)
 	}
 	if held.PrototypesURL != "" {
 		cfg.PrototypesURL = held.PrototypesURL
 	}
 	if held.PrototypesSHA256 != "" {
-		cfg.PrototypesSHA256 = held.PrototypesSHA256
+		cfg.PrototypesSHA256 = normDigest(held.PrototypesSHA256)
 	}
 	cfg.resolve()
 	if held.Threshold != 0 {
@@ -156,8 +123,6 @@ func (a *app) configure(ctx context.Context, held config, dataDir string) error 
 	if held.TileOverlap != 0 {
 		cfg.TileOverlap = held.TileOverlap
 	}
-	cfg.CameraHosts = held.CameraHosts
-	cfg.CameraStreams = held.CameraStreams
 	cfg.PauseOnFailure = held.PauseOnFailure
 	cfg.DetectOnlyPrinting = held.DetectOnlyPrinting
 	cfg.Enabled = held.Enabled
@@ -202,9 +167,18 @@ func (a *app) configure(ctx context.Context, held config, dataDir string) error 
 	a.dataDir = dataDir
 	a.store = st
 	a.storeMu.Unlock()
-	a.rtsp.load(dataDir)
+	// The RTSP picture source of 0.4.x kept each printer's camera login in
+	// plain text here (and in a .tmp beside it while it wrote). Nothing reads
+	// them any more, so they are deleted.
+	if dataDir != "" {
+		for _, name := range []string{"rtsp-sources.json", "rtsp-sources.json.tmp"} {
+			if err := os.Remove(filepath.Join(dataDir, name)); err == nil {
+				slog.InfoContext(ctx, "deleted the camera logins the RTSP picture source of 0.4.x kept", "file", name)
+			}
+		}
+	}
 	if legacy := st.allFeeders(); len(legacy) > 0 {
-		slog.WarnContext(ctx, "the built-in feeder of 0.3.x is retired: set an RTSP picture source for each printer it fed on the Spaghetti tab", "printers", len(legacy))
+		slog.WarnContext(ctx, "the built-in feeder of 0.3.x is retired: give each printer it fed a Connect camera whose settings carry snapshot_every", "printers", len(legacy))
 	}
 	// The server-wide settings are the extension's options alone, which only
 	// whoever may configure the extension changes (its settings page). What
@@ -223,10 +197,6 @@ func (a *app) watch(ctx context.Context, conn *wirerpc.Conn) {
 	files := storageapi.NewClient(conn)
 	devices := deviceapi.NewClient(conn)
 
-	a.clientsMu.Lock()
-	a.bus, a.devices = bus, devices
-	a.clientsMu.Unlock()
-	go a.rtsp.run(ctx)
 	// Preload the model so the Spaghetti tab shows it as loaded and a bad
 	// download surfaces at startup instead of on the first frame. The store
 	// is set by plugin.configure, which the host sends first; wait for it.
@@ -293,11 +263,13 @@ func (a *app) handleEvent(ctx context.Context, bus *busapi.Client, files *storag
 			slog.WarnContext(ctx, "a snapshot event could not be parsed", "error", err)
 			return
 		}
-		printer := snap.Printer
-		if printer == "" {
-			printer = strings.TrimPrefix(env.Subject, "camera:")
+		// The event names the printer the camera watches. A camera bound
+		// to no printer cannot be attributed: its subject is the camera's
+		// own id, never a printer's.
+		if snap.Printer == "" {
+			return
 		}
-		go a.onSnapshot(ctx, bus, files, devices, printer, snap)
+		go a.onSnapshot(ctx, bus, files, devices, snap.Printer, snap)
 
 	case event.TypeDeviceJobStarted, event.TypeDeviceJobSettled:
 		device := strings.TrimPrefix(env.Subject, "device:")
@@ -310,16 +282,8 @@ func (a *app) handleEvent(ctx context.Context, bus *busapi.Client, files *storag
 	}
 }
 
-// onSnapshot fetches the frame, runs detection and updates the printer state.
-// clients answers the bus and device clients watch set, nil before.
-func (a *app) clients() (*busapi.Client, *deviceapi.Client) {
-	a.clientsMu.Lock()
-	defer a.clientsMu.Unlock()
-	return a.bus, a.devices
-}
-
-// frameIn is one frame to score: from a Connect snapshot (Path names it in
-// the storage) or from the printer's RTSP source (Camera "rtsp", no Path).
+// frameIn is one frame to score, read from a Connect snapshot (Path names it
+// in the storage).
 type frameIn struct {
 	Printer string
 	Camera  string
@@ -328,17 +292,13 @@ type frameIn struct {
 	Bytes   []byte
 }
 
-// onSnapshot reads one of Connect's stored camera snapshots and scores it. A
-// printer with an RTSP source is scored from that source only.
+// onSnapshot reads one of Connect's stored camera snapshots and scores it.
 func (a *app) onSnapshot(ctx context.Context, bus *busapi.Client, files *storageapi.Client, devices *deviceapi.Client, printer string, snap snapshotEvent) {
 	defer func() {
 		if r := recover(); r != nil {
 			slog.ErrorContext(ctx, "snapshot processing panicked", "printer", printer, "panic", r)
 		}
 	}()
-	if a.rtsp.has(printer) {
-		return
-	}
 	cfg := a.cfgFor(printer)
 	if !cfg.Enabled {
 		return
@@ -392,8 +352,13 @@ func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *devic
 	if !cfg.Enabled {
 		return
 	}
-	if cfg.DetectOnlyPrinting && !a.printingNow(ctx, devices, printer) {
-		return
+	// The device read also keeps the pause bookkeeping current (a print the
+	// module paused and a person resumed), so it is made whenever pausing
+	// is on, even when detection runs outside prints too.
+	if cfg.DetectOnlyPrinting || cfg.PauseOnFailure {
+		if printing := a.printingNow(ctx, devices, printer); cfg.DetectOnlyPrinting && !printing {
+			return
+		}
 	}
 	if len(buf) == 0 || int64(len(buf)) > cfg.MaxFrameBytes {
 		return
@@ -473,7 +438,7 @@ func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *devic
 		return
 	}
 
-	alerting, paused := a.update(printer, maxConf, len(dets))
+	alerting, paused := a.update(printer, in.Camera, maxConf, len(dets))
 	slog.InfoContext(ctx, "frame scored", "printer", printer, "camera", in.Camera,
 		"took", took.String(), "max_confidence", maxConf, "detections", len(dets),
 		"smoothed", a.smoothedOf(printer))
@@ -506,13 +471,19 @@ func (a *app) scoreFrame(ctx context.Context, bus *busapi.Client, devices *devic
 	}
 
 	if paused && cfg.PauseOnFailure {
+		// update noted the attempt, so a refused pause is not sent again at
+		// every frame of this print; only one the printer took is shown as
+		// paused by the module.
 		res, err := devices.Command(ctx, deviceapi.CommandParams{ID: printer, Verb: "core.command.pause_print"})
-		if err != nil {
+		switch {
+		case err != nil:
 			slog.WarnContext(ctx, "the pause command failed", "printer", printer, "error", err)
-		} else {
-			slog.InfoContext(ctx, "print paused by failure-detector", "printer", printer, "ok", res.OK, "reason", res.MachineReason)
+		case !res.OK:
+			slog.WarnContext(ctx, "the printer did not take the pause", "printer", printer, "reason", res.MachineReason)
+		default:
+			slog.InfoContext(ctx, "print paused by failure-detector", "printer", printer)
+			a.setPaused(printer, true)
 		}
-		a.setPaused(printer, true)
 	}
 }
 
@@ -658,6 +629,11 @@ func downloadVerified(ctx context.Context, url, path, sha string) error {
 	if sha == "" {
 		return fmt.Errorf("failure-detector: no sha256 is set for %s: set model_sha256 (or prototypes_sha256) together with a third-party URL", safeURL(url))
 	}
+	if !sha256Hex.MatchString(sha) {
+		// It could never match: nothing is fetched, rather than the whole
+		// file at every retry.
+		return fmt.Errorf("failure-detector: the sha256 set for %s is not 64 hexadecimal digits", safeURL(url))
+	}
 	slog.InfoContext(ctx, "downloading", "url", safeURL(url), "path", filepath.Base(path))
 	req, err := newGet(ctx, url)
 	if err != nil {
@@ -698,11 +674,22 @@ type printerState struct {
 	maxConf    float64
 	smoothed   float64
 	alerting   bool
+	// pauseTried is set when this print crossed the pause threshold and a
+	// pause was sent, taken or not: no second pause is sent in the print
+	// unless a person resumes it. paused is set when the printer took the
+	// pause, and sawPaused when the device view then read anything but
+	// PRINTING. A PRINTING read after that is a person's resume, which
+	// clears all three; so does the end of the job.
+	pauseTried bool
 	paused     bool
-	dups       int64  // frames skipped because they were byte-identical to the previous one
-	lastHash   string // sha256 of the last processed frame, for dedup
+	sawPaused  bool
+	pausedAt   time.Time // when the printer took the pause
+	dups       int64     // frames skipped because they were byte-identical to the previous one
+	lastHash   string    // sha256 of the last processed frame, for dedup
 	lastFrame  time.Time
-	lastCam    time.Time
+	// cameras are the cameras whose frames the statistics of this print are
+	// made of: /status shows them only to a caller who may observe each.
+	cameras map[string]bool
 }
 
 func (a *app) state(printer string) *printerState {
@@ -722,7 +709,7 @@ func (a *app) setPrinting(printer string, printing bool) {
 	s.printing = printing
 	s.known = true
 	if !printing {
-		s.paused = false
+		s.paused, s.pauseTried, s.sawPaused = false, false, false
 	}
 	a.mu.Unlock()
 }
@@ -737,17 +724,45 @@ func (a *app) resetStats(printer string) {
 	s.maxConf = 0
 	s.smoothed = 0
 	s.alerting = false
-	s.paused = false
+	s.paused, s.pauseTried, s.sawPaused = false, false, false
 	s.dups = 0
 	s.lastHash = ""
+	s.cameras = nil
 	a.mu.Unlock()
 }
 
-func (a *app) isPrinting(printer string) bool {
+// resumeGrace is how long after a pause the printer took a PRINTING read is
+// still the pause taking effect. A read later than that is a resume, even
+// when no read saw the printer paused (snapshots come every 30 s or so, and
+// a person may resume between two of them).
+const resumeGrace = 2 * time.Minute
+
+// noteDeviceState records what the printer's device view says: printing or
+// not. After a pause the printer took, a read that is not PRINTING and then
+// one that is, or a PRINTING read resumeGrace after the pause, means a
+// person resumed the print: the smoothing starts afresh, so a failure that
+// persists pauses it again after a few frames rather than at the next one. A
+// pause the printer refused leaves it PRINTING, and is not mistaken for a
+// resume. It runs only on a device read (printingNow); while that read
+// fails, the job events alone cannot tell a resume, and the module pauses at
+// most once in the job.
+func (a *app) noteDeviceState(printer string, printing bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	s, ok := a.states[printer]
-	return ok && s.known && s.printing
+	st := a.states[printer]
+	if st == nil {
+		st = &printerState{}
+		a.states[printer] = st
+	}
+	switch {
+	case !printing && st.paused:
+		st.sawPaused = true
+	case printing && st.paused && (st.sawPaused || time.Since(st.pausedAt) >= resumeGrace):
+		st.pauseTried, st.paused, st.sawPaused = false, false, false
+		st.smoothed, st.alerting = 0, false
+	}
+	st.printing = printing
+	st.known = true
 }
 
 // printingNow reports whether the printer is currently printing and not
@@ -762,15 +777,7 @@ func (a *app) printingNow(ctx context.Context, devices *deviceapi.Client, printe
 			var s string
 			if json.Unmarshal(raw, &s) == nil {
 				printing := s == "PRINTING"
-				a.mu.Lock()
-				st := a.states[printer]
-				if st == nil {
-					st = &printerState{}
-					a.states[printer] = st
-				}
-				st.printing = printing
-				st.known = true
-				a.mu.Unlock()
+				a.noteDeviceState(printer, printing)
 				return printing
 			}
 		}
@@ -796,7 +803,6 @@ func (a *app) printingNow(ctx context.Context, devices *deviceapi.Client, printe
 	return printing
 }
 
-// throttle reports whether a frame of this camera may be processed now.
 // publicError is err as /status shows it: without the server's data path.
 func (a *app) publicError(err error) string {
 	msg := err.Error()
@@ -832,6 +838,8 @@ func (a *app) throttleDue(printer string, cfg config) bool {
 	return !ok || time.Since(s.lastFrame) >= time.Duration(a.intervalFor(printer, cfg))*time.Second
 }
 
+// throttle reports whether a frame of this printer may be processed now, and
+// if so takes the slot.
 func (a *app) throttle(printer string, cfg config) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -847,8 +855,6 @@ func (a *app) throttle(printer string, cfg config) bool {
 	return true
 }
 
-// intervalFor is the check interval for one printer: the per-printer override
-// from the Spaghetti tab when set, else the global min_interval_seconds default.
 // cfgFor is the settings that apply to one printer: the server-wide ones
 // with that printer's own (enabled, pause_on_failure, thresholds) over them.
 func (a *app) cfgFor(printer string) config {
@@ -864,6 +870,8 @@ func (a *app) cfgFor(printer string) config {
 	return cfg
 }
 
+// intervalFor is the check interval for one printer: the per-printer override
+// from the Spaghetti tab when set, else the global min_interval_seconds default.
 func (a *app) intervalFor(printer string, cfg config) int {
 	if ov, ok := a.getStore().printerOverrideOf(printer); ok && ov.IntervalSeconds != nil {
 		// Never more often than the server-wide default (see
@@ -874,26 +882,33 @@ func (a *app) intervalFor(printer string, cfg config) int {
 }
 
 // update folds one frame's max confidence into the EWMA and reports whether
-// the alert and pause thresholds are crossed.
-func (a *app) update(printer string, maxConf float64, nDets int) (alerting, paused bool) {
+// the alert threshold is crossed and whether a pause is due (once a print).
+func (a *app) update(printer, camera string, maxConf float64, nDets int) (alerting, paused bool) {
 	cfg := a.cfgFor(printer)
 	s := a.state(printer)
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if s.cameras == nil {
+		s.cameras = map[string]bool{}
+	}
+	s.cameras[camera] = true
+	if s.frames == 0 {
+		s.smoothed = 0
+	}
 	s.frames++
 	s.detections += int64(nDets)
 	if maxConf > s.maxConf {
 		s.maxConf = maxConf
 	}
-	if s.frames == 1 {
+	if s.frames == 1 && s.smoothed == 0 {
 		s.smoothed = maxConf
 	} else {
 		s.smoothed = cfg.Smoothing*maxConf + (1-cfg.Smoothing)*s.smoothed
 	}
 	s.alerting = s.smoothed >= cfg.AlertThreshold
-	paused = cfg.PauseOnFailure && s.smoothed >= cfg.PauseThreshold && !s.paused
+	paused = cfg.PauseOnFailure && s.smoothed >= cfg.PauseThreshold && !s.pauseTried
 	if paused {
-		s.paused = true
+		s.pauseTried = true
 	}
 	return s.alerting, paused
 }
@@ -903,6 +918,8 @@ func (a *app) setPaused(printer string, v bool) {
 	defer a.mu.Unlock()
 	if s, ok := a.states[printer]; ok {
 		s.paused = v
+		s.sawPaused = false
+		s.pausedAt = time.Now()
 	}
 }
 
